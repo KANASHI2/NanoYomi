@@ -222,10 +222,11 @@ impl Reader {
         let chapter = self.chapters[index].clone();
         let title = self.manga["title"].as_str().unwrap_or_default().to_string();
         let url = chapter["url"].as_str().unwrap_or_default();
-        let unread = self.store.read(cx)
-        .get(&self.source.id, self.manga["url"].as_str().unwrap_or_default())
-        .is_some_and(|s| s.marks.get(url) == Some(&false));
-        let start = if unread { 0 } else { start };
+        let start = start_page(
+            self.store.read(cx).get(&self.source.id, self.manga["url"].as_str().unwrap_or_default()),
+            url,
+            start,
+        );
         cx.spawn(async move |this, cx| {
             // A downloaded chapter reads from disk, with no network at all.
             let local = { let (source, chapter) = (source.clone(), chapter.clone()); cx.background_executor().spawn(async move { crate::downloads::local_pages(&source, &title, &chapter) }).await };
@@ -373,8 +374,8 @@ impl Reader {
         let (source, manga, chapters) = (self.source.clone(), self.manga.clone(), self.chapters.clone());
         self.store.update(cx, |store, cx| {
             store.update(&source.id, &source.name, &manga, cx, |s| {
-                if s.chapters.len() != chapters.len() {
-                    s.chapters = chapters.to_vec();
+                if s.chapters.is_empty() {
+                    s.chapters = chapters;
                 }
                 if finished && !progress.chapter_url.is_empty() {
                     s.marks.insert(progress.chapter_url.clone(), true);
@@ -610,10 +611,14 @@ impl Reader {
                             .when(!on, |d| d.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT))))
                             .child(div().truncate().child(name))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.chapter_menu = false;
-                                this.open_chapter(i, 0, cx);
-                                this.show_chrome(Duration::from_secs(3), cx);
+                             cx.stop_propagation();
+                             this.chapter_menu = false;
+                             let url = this.chapters[i]["url"].as_str().unwrap_or_default();
+                             let page = this.store.read(cx)
+                                 .get(&this.source.id, this.manga["url"].as_str().unwrap_or_default())
+                                 .map_or(0, |s| s.resume_page(url));
+                             this.open_chapter(i, page, cx);
+                             this.show_chrome(Duration::from_secs(3), cx);
                             }))
                     })
                     .collect::<Vec<_>>()
@@ -736,6 +741,11 @@ impl Reader {
         })
         .detach();
     }
+}
+
+fn start_page(series: Option<&crate::store::Series>, url: &str, start: usize) -> usize {
+    let reset = series.is_some_and(|s| s.marks.get(url) == Some(&false) && !s.chapter_progress.contains_key(url));
+    if reset { 0 } else { start }
 }
 
 fn glide_step(remaining: f32, dt: f32) -> f32 {
@@ -990,6 +1000,32 @@ impl Render for Reader {
 #[cfg(test)]
 mod tests {
     use gpui::{px, size};
+
+    #[test]
+    fn start_page_resets_unstarted_unread_mark_but_resumes_in_progress() {
+        let mut s = crate::store::Series::new("1".into(), "S".into(), serde_json::json!({ "url": "/m" }));
+        s.set_progress(crate::store::Progress {
+            chapter_url: "/c1".into(),
+            chapter_name: "Ch.1".into(),
+            page: 9,
+            pages: 20,
+            at: 100,
+        });
+
+        // Marked unread: chapter_progress is cleared, while s.progress still points to /c1 at page 9.
+        s.mark(&["/c1".into()], false);
+        assert_eq!(super::start_page(Some(&s), "/c1", 9), 0);
+
+        // Partially read after being marked unread: marks["/c1"] is still false, but chapter_progress is set.
+        s.set_progress(crate::store::Progress {
+            chapter_url: "/c1".into(),
+            chapter_name: "Ch.1".into(),
+            page: 5,
+            pages: 20,
+            at: 200,
+        });
+        assert_eq!(super::start_page(Some(&s), "/c1", 5), 5);
+    }
 
     #[test]
     fn glide_eats_a_share_and_settles() {

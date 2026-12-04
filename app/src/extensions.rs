@@ -39,8 +39,8 @@ pub struct Ext {
 
 impl Ext {
     /// An installed extension that none of your repos lists any more.
-    pub fn orphan(pkg: &str, name: &str, version: &str, langs: Vec<String>) -> Ext {
-        Ext { pkg: pkg.into(), name: name.into(), version: version.into(), langs, nsfw: false, mixed: false, source_ids: vec![], sites: vec![], site: None, icon_url: String::new(), jar_url: String::new(), key: String::new() }
+    pub fn orphan(pkg: &str, name: &str, version: &str, langs: Vec<String>, icon_url: String) -> Ext {
+        Ext { pkg: pkg.into(), name: name.into(), version: version.into(), langs, nsfw: false, mixed: false, source_ids: vec![], sites: vec![], site: None, icon_url, jar_url: String::new(), key: String::new() }
     }
 }
 
@@ -75,6 +75,9 @@ fn split_sites(sources: &[(String, String)]) -> Vec<String> {
 
 /// Extension icons come from a public CDN, not through a source.
 pub fn fetch_icon(url: &str) -> Result<Vec<u8>, String> {
+    if !url.starts_with("http") {
+        return std::fs::read(url).map_err(|e| format!("{url}: {e}"));
+    }
     let mut res = ureq::get(url).call().map_err(|e| format!("{url}: {e}"))?;
     res.body_mut().with_config().limit(1024 * 1024).read_to_vec().map_err(|e| e.to_string())
 }
@@ -106,11 +109,6 @@ pub fn add_repo(input: &str) -> Result<Repo, String> {
     Ok(Repo { url, name, key })
 }
 
-fn cache_file(data_dir: &Path, repo: &Repo) -> PathBuf {
-    let hash = crate::fnv(&repo.url);
-    data_dir.join("repos").join(format!("{hash:016x}.json"))
-}
-
 /// Every repo's extensions, plus a line for each repo that failed.
 pub fn fetch_index(repos: &[Repo], data_dir: &Path) -> (Vec<Ext>, Vec<String>) {
     let mut list = vec![];
@@ -118,8 +116,7 @@ pub fn fetch_index(repos: &[Repo], data_dir: &Path) -> (Vec<Ext>, Vec<String>) {
     for repo in repos {
         let fetched = get(&repo.url).and_then(Body::into_string).and_then(|text| {
             let exts = parse_index(&text, &repo.key)?;
-            let file = cache_file(data_dir, repo);
-            let _ = std::fs::create_dir_all(file.parent().unwrap_or(data_dir)).and_then(|_| std::fs::write(file, &text));
+            save_index(&repo.url, &exts);
             Ok(exts)
         });
         match fetched {
@@ -134,8 +131,72 @@ pub fn fetch_index(repos: &[Repo], data_dir: &Path) -> (Vec<Ext>, Vec<String>) {
     (list, errors)
 }
 
+/// Lists in the cache database are one string with a line each.
+fn lines(v: &[String]) -> String {
+    v.join("\n")
+}
+
+fn unlines(s: String) -> Vec<String> {
+    if s.is_empty() { vec![] } else { s.split('\n').map(str::to_string).collect() }
+}
+
+/// Remembers what a repo listed, in place of the last list.
+fn save_index(url: &str, exts: &[Ext]) {
+    crate::cache_db::with(|c| {
+        let tx = c.unchecked_transaction()?;
+        tx.execute("DELETE FROM repo_exts WHERE repo = ?1", [url])?;
+        let mut put = tx.prepare(
+            "INSERT INTO repo_exts(repo, pos, pkg, name, version, langs, nsfw, mixed, source_ids, sites, site, icon_url, jar_url, key) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        )?;
+        for (i, e) in exts.iter().enumerate() {
+            put.execute(rusqlite::params![url, i as i64, e.pkg, e.name, e.version, lines(&e.langs), e.nsfw, e.mixed, lines(&e.source_ids), lines(&e.sites), e.site, e.icon_url, e.jar_url, e.key])?;
+        }
+        drop(put);
+        tx.commit()
+    });
+}
+
+/// What a repo listed last time, only if it was listed under the key the repo has now.
+fn load_index(url: &str, key: &str) -> Vec<Ext> {
+    crate::cache_db::with(|c| {
+        let mut q = c.prepare("SELECT pkg, name, version, langs, nsfw, mixed, source_ids, sites, site, icon_url, jar_url, key FROM repo_exts WHERE repo = ?1 AND key = ?2 ORDER BY pos")?;
+        q.query_map([url, key], |r| {
+            Ok(Ext {
+                pkg: r.get(0)?,
+                name: r.get(1)?,
+                version: r.get(2)?,
+                langs: unlines(r.get(3)?),
+                nsfw: r.get(4)?,
+                mixed: r.get(5)?,
+                source_ids: unlines(r.get(6)?),
+                sites: unlines(r.get(7)?),
+                site: r.get(8)?,
+                icon_url: r.get(9)?,
+                jar_url: r.get(10)?,
+                key: r.get(11)?,
+            })
+        })?
+        .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// The saved list, or the file older versions kept in its place, which is moved into the database the first time it's read.
 fn cached(repo: &Repo, data_dir: &Path) -> Vec<Ext> {
-    std::fs::read_to_string(cache_file(data_dir, repo)).ok().and_then(|t| parse_index(&t, &repo.key).ok()).unwrap_or_default()
+    let saved = load_index(&repo.url, &repo.key);
+    if !saved.is_empty() {
+        return saved;
+    }
+    let file = legacy_file(data_dir, repo);
+    let Some(exts) = std::fs::read_to_string(&file).ok().and_then(|t| parse_index(&t, &repo.key).ok()) else { return vec![] };
+    save_index(&repo.url, &exts);
+    let _ = std::fs::remove_file(file);
+    exts
+}
+
+fn legacy_file(data_dir: &Path, repo: &Repo) -> PathBuf {
+    let hash = crate::fnv(&repo.url);
+    data_dir.join("repos").join(format!("{hash:016x}.json"))
 }
 
 pub fn cached_index(repos: &[Repo], data_dir: &Path) -> Vec<Ext> {
@@ -190,26 +251,78 @@ fn dir(data_dir: &Path) -> PathBuf {
 
 /// Downloads the jar unless this version is already here, and removes older versions.
 pub fn install(ext: &Ext, data_dir: &Path) -> Result<PathBuf, String> {
-    let dir = dir(data_dir);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let jar = dir.join(format!("{}-{}.jar", ext.pkg, ext.version));
+    let jar = jar_path(data_dir, &ext.pkg, &ext.version)?;
     if !jar.exists() {
         let bytes = get(&ext.jar_url)?.into_bytes()?;
-        let tmp = jar.with_extension("part");
-        std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &jar)).map_err(|e| e.to_string())?;
+        write_jar(&jar, &bytes)?;
     }
-    std::fs::write(jar.with_extension("key"), &ext.key).map_err(|e| e.to_string())?;
-    for (pkg, other) in installed(data_dir) {
-        if pkg == ext.pkg && other != jar {
+    finish(&ext.pkg, &jar, &ext.key, data_dir)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Local {
+    pub path: PathBuf,
+    pub pkg: String,
+    pub name: String,
+    pub version: String,
+    pub key: String,
+}
+
+pub fn local_from(path: PathBuf, info: &Value) -> Result<Local, String> {
+    let text = |k: &str| info[k].as_str().unwrap_or_default().to_string();
+    let (pkg, key) = (text("pkg"), text("key"));
+    let name = Some(text("name")).filter(|n| !n.is_empty()).unwrap_or_else(|| pkg.rsplit('.').next().unwrap_or(&pkg).to_string());
+    // The file name is `<package>-<version>.jar`, so neither may hold a dash.
+    let version = text("version").replace(['-', '/', '\\'], "_");
+    if pkg.is_empty() || key.len() != 64 || !pkg.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_') {
+        return Err("This jar doesn't look like an extension".into());
+    }
+    Ok(Local { path, pkg, name, version, key })
+}
+
+/// The icon is a URL or a file.
+pub fn install_local(local: &Local, icon: &str, data_dir: &Path) -> Result<PathBuf, String> {
+    let jar = jar_path(data_dir, &local.pkg, &local.version)?;
+    if jar != local.path {
+        write_jar(&jar, &std::fs::read(&local.path).map_err(|e| e.to_string())?)?;
+    }
+    let icon_file = jar.with_extension("icon");
+    let _ = std::fs::remove_file(&icon_file);
+    if !icon.trim().is_empty() {
+        std::fs::write(icon_file, icon.trim()).map_err(|e| e.to_string())?;
+    }
+    finish(&local.pkg, &jar, &local.key, data_dir)
+}
+
+fn jar_path(data_dir: &Path, pkg: &str, version: &str) -> Result<PathBuf, String> {
+    let dir = dir(data_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join(format!("{pkg}-{version}.jar")))
+}
+
+fn write_jar(jar: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = jar.with_extension("part");
+    std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, jar)).map_err(|e| e.to_string())
+}
+
+fn finish(pkg: &str, jar: &Path, key: &str, data_dir: &Path) -> Result<PathBuf, String> {
+    std::fs::write(jar.with_extension("key"), key).map_err(|e| e.to_string())?;
+    for (p, other) in installed(data_dir) {
+        if p == pkg && other != jar {
             remove(&other);
         }
     }
-    Ok(jar)
+    Ok(jar.to_path_buf())
 }
 
 fn remove(jar: &Path) {
     let _ = std::fs::remove_file(jar);
     let _ = std::fs::remove_file(jar.with_extension("key"));
+    let _ = std::fs::remove_file(jar.with_extension("icon"));
+}
+
+pub fn icon_for(jar: &Path) -> Option<String> {
+    std::fs::read_to_string(jar.with_extension("icon")).ok().map(|i| i.trim().to_string()).filter(|i| !i.is_empty())
 }
 
 /// The key a jar must be signed with: the one its repo had when it was installed.
@@ -276,6 +389,78 @@ impl Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn repo() -> Repo {
+        Repo { url: "https://r.example/index.json".into(), name: "R".into(), key: "ab".repeat(32) }
+    }
+
+    /// Spelled out with no `..` so a new field stops this compiling until it's saved in `save_index` and read in `load_index`.
+    fn ext(n: usize) -> Ext {
+        Ext {
+            pkg: format!("pkg.{n}"),
+            name: format!("Ext {n}"),
+            version: "1.4.2".into(),
+            langs: vec!["en".into(), "ja".into()],
+            nsfw: true,
+            mixed: true,
+            source_ids: vec!["11".into(), "22".into()],
+            sites: vec!["a.example".into(), "b.example".into()],
+            site: Some("a.example".into()),
+            icon_url: "https://i.example/icon.png".into(),
+            jar_url: "https://j.example/ext.jar".into(),
+            key: repo().key,
+        }
+    }
+
+    #[test]
+    fn a_saved_list_reads_back_whole_and_in_order() {
+        crate::cache_db::open(&std::env::temp_dir().join(format!("nano-cache-{}-exts.db", std::process::id())));
+        let list = vec![ext(2), ext(1), Ext { langs: vec![], source_ids: vec![], sites: vec![], site: None, nsfw: false, mixed: false, ..ext(3) }];
+        save_index(&repo().url, &list);
+        let back = load_index(&repo().url, &repo().key);
+        assert_eq!(format!("{back:?}"), format!("{list:?}"), "a field was not saved, add it to save_index and load_index");
+        save_index(&repo().url, &list[..1]);
+        assert_eq!(load_index(&repo().url, &repo().key).len(), 1, "a new list replaces the old one");
+        assert!(load_index(&repo().url, &"cd".repeat(32)).is_empty(), "a list saved under another key isn't trusted");
+    }
+
+    #[test]
+    fn the_file_older_versions_kept_is_moved_into_the_database() {
+        let dir = std::env::temp_dir().join(format!("nano-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = Repo { url: "https://legacy.example/index.json".into(), ..repo() };
+        std::fs::create_dir_all(dir.join("repos")).unwrap();
+        let index = serde_json::json!({ "signingKey": repo.key, "extensionList": { "extensions": [{
+            "packageName": "pkg.old", "name": "Tachiyomi: Old", "versionName": "1.0",
+            "sources": [{ "id": "5", "language": "en", "name": "Old" }], "resources": { "jarUrl": "https://j.example/old.jar" } }] } });
+        let file = legacy_file(&dir, &repo);
+        std::fs::write(&file, index.to_string()).unwrap();
+        crate::cache_db::open(&std::env::temp_dir().join(format!("nano-cache-{}-exts.db", std::process::id())));
+        assert_eq!(cached(&repo, &dir).iter().map(|e| e.pkg.as_str()).collect::<Vec<_>>(), ["pkg.old"]);
+        assert!(!file.exists(), "the old file is gone once it's imported");
+        assert_eq!(cached(&repo, &dir).len(), 1, "and the list now comes from the database");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_picked_jar_installs_under_its_own_key_and_replaces_older_versions() {
+        let dir = std::env::temp_dir().join(format!("nano-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let picked = dir.join("mine.jar");
+        std::fs::write(&picked, b"jar").unwrap();
+        let info = |v: &str| serde_json::json!({ "pkg": "my.ext", "version": v, "name": "Mine", "key": "ab".repeat(32) });
+        let old = local_from(picked.clone(), &info("1.0-beta")).unwrap();
+        assert_eq!(old.version, "1.0_beta", "a dash would break the file name");
+        install_local(&old, "", &dir).unwrap();
+        let new = local_from(picked, &info("1.1")).unwrap();
+        let jar = install_local(&new, " /tmp/icon.png ", &dir).unwrap();
+        assert_eq!(installed(&dir), vec![("my.ext".to_string(), jar.clone())], "the older version is gone");
+        assert_eq!(key_for(&jar), "ab".repeat(32));
+        assert_eq!(icon_for(&jar).as_deref(), Some("/tmp/icon.png"));
+        assert!(local_from(dir.join("x.jar"), &serde_json::json!({ "pkg": "../x", "key": "ab".repeat(32) })).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn only_the_pinned_key_is_accepted() {

@@ -1,5 +1,5 @@
 # Pushing a tag that starts with v builds Nano for every desktop platform and architecture, each with the extension
-# host and a trimmed Java runtime, and attaches the builds to that tag's GitHub release.
+# host and a trimmed Java runtime, and attaches the installers to that tag's GitHub release.
 # Linux ARM64 builds on a hosted arm runner (public repos only). Windows ARM64 is cross-compiled on x64, and the
 # Intel Mac build is cross-compiled on the ARM Mac.
 name: Build
@@ -30,7 +30,8 @@ jobs:
       matrix:
         include:
           - { name: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc, jdk: x64 }
-          - { name: windows-arm64, os: windows-latest, target: aarch64-pc-windows-msvc, jdk: aarch64 }
+          # QuickJS has no Windows ARM64 library, so this ships an x64 runtime that runs emulated
+          - { name: windows-arm64, os: windows-latest, target: aarch64-pc-windows-msvc, jdk: x64 }
           - { name: macos-arm64, os: macos-latest, target: aarch64-apple-darwin, jdk: aarch64 }
           - { name: macos-x64, os: macos-latest, target: x86_64-apple-darwin, jdk: x64 }
           - { name: linux-x64, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, jdk: x64 }
@@ -113,9 +114,6 @@ jobs:
             --strip-debug --no-man-pages --no-header-files --compress=2 --output dist/nano/host/jre
           test -f "dist/nano/host/jre/bin/java$exe"
           du -sh dist/nano dist/nano/host/jre
-          # A tarball keeps the executable bits that upload-artifact's zip drops. Windows doesn't need them.
-          cd dist
-          if [ -n "$exe" ]; then 7z a -bso0 "../nano-${{ matrix.name }}.zip" nano; else tar -czf "../nano-${{ matrix.name }}.tar.gz" nano; fi
 
       # A .app wraps the binary, host and runtime, and a .dmg holds the app. It is ad-hoc signed, so Gatekeeper asks on first launch instead of calling it damaged.
       - name: macOS app and dmg
@@ -152,6 +150,20 @@ jobs:
           mkdir dist/dmg && cp -R dist/Nano.app dist/dmg/ && ln -s /Applications dist/dmg/Applications
           hdiutil create -volname Nano -srcfolder dist/dmg -ov -format UDZO "nano-${{ matrix.name }}.dmg"
 
+      # A per-user .msi with no admin prompt and no wizard
+      - name: Windows installer
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          version="${version%%[-+]*}"
+          arch=x64; [[ "${{ matrix.target }}" == aarch64* ]] && arch=arm64
+          dotnet tool install --global wix --version 5.0.2
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          wix build packaging/nano.wxs -arch $arch \
+            -d Version="$version" -d Source="$(cygpath -m "$PWD")/dist/nano" -d Icon="$(cygpath -m "$PWD")/packaging/nano.ico" -o "nano-${{ matrix.name }}.msi"
+          ls -lh nano-${{ matrix.name }}.msi
+
       # The GNOME runtime carries WebKitGTK and the graphics libraries, so the bundle runs on any distro with Flatpak.
       - name: Flatpak
         if: runner.os == 'Linux'
@@ -172,7 +184,7 @@ jobs:
           flatpak build-bundle --arch=$arch --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo repo "nano-${{ matrix.name }}.flatpak" app.nano.Reader
           ls -lh nano-${{ matrix.name }}.flatpak
 
-      # Each file goes up as-is, so the .dmg, .flatpak and .tar.gz aren't wrapped in a zip.
+      # Each installer goes up as-is, without a zip around it
       - name: Upload to the release
         shell: bash
         env:

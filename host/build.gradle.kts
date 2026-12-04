@@ -24,8 +24,8 @@ dependencies {
     // Android ships org.json and extensions use it (Comix calls JSONObject.quote).
     implementation("org.json:json:20250517")
     implementation("com.github.mihonapp:injekt:91edab2317")
-    // QuickJS on the JVM, for extensions that run a site's JavaScript.
-    implementation("org.mozilla:rhino:1.7.15")
+    // QuickJS for extensions that run a site's JavaScript. Bundles the native library for macOS, Linux and Windows.
+    implementation("io.github.dokar3:quickjs-kt-jvm:1.0.0-alpha13")
     // WebP for BitmapFactory, which ImageIO can't read alone. Pure Java.
     implementation("com.twelvemonkeys.imageio:imageio-webp:3.12.0")
     testImplementation("org.junit.jupiter:junit-jupiter:5.11.4")

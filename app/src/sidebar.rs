@@ -78,7 +78,11 @@ impl Root {
         let narrow = self.store.read(cx).prefs().sidebar_collapsed;
         let in_screen = self.migrate.is_none();
         let sources = self.registry.read(cx).browsable(self.store.read(cx));
-        let icon_urls: std::collections::HashMap<String, String> = self.registry.read(cx).index.iter().flat_map(|i| i.iter()).map(|e| (e.pkg.clone(), e.icon_url.clone())).collect();
+        let registry = self.registry.read(cx);
+        let mut icon_urls: std::collections::HashMap<String, String> = registry.index.iter().flat_map(|i| i.iter()).map(|e| (e.pkg.clone(), e.icon_url.clone())).collect();
+        for (pkg, icon) in &registry.icons {
+            icon_urls.entry(pkg.clone()).or_insert_with(|| icon.clone());
+        }
         let icons: Vec<Option<std::sync::Arc<gpui::RenderImage>>> = sources
             .iter()
             .map(|s| {
@@ -233,7 +237,7 @@ impl Root {
             .flex_none()
             .overflow_hidden()
             .h_full()
-            .bg(rgb(0x11100E))
+            .bg(rgb(crate::PANEL_BG))
             .border_r_1()
             .border_color(rgb(RULE))
             .flex()

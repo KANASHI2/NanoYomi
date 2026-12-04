@@ -7,20 +7,23 @@ use crate::images::ImageCache;
 use crate::registry::Registry;
 use crate::store::{Series, Store, ago, now_ms};
 use crate::segmented::Segmented;
-use gpui::AnimationExt;
+use gpui::{AnimationExt, App, ClickEvent, Div, Task, px};
 use crate::{ACCENT, ACCENT_TEXT, FAINT, LINE, MUTED, RULE, SURFACE, Source, TEXT, heading, pill};
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState,
     ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div, list,
     prelude::FluentBuilder, relative, rgb,
+    ScrollHandle, point
 };
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 use std::sync::Arc;
 
 const PAD: f32 = 40.;
 const GAP: f32 = 20.;
 /// How many recent chapters the Updates page lists.
 const UPDATES: usize = 100;
+const CONTINUE_READING_SIZE: usize = 10;
 
 pub struct Resume {
     pub source: Source,
@@ -113,7 +116,9 @@ pub struct Library {
     /// Categories, as tabs. `category` is the chosen one's order, or None for all.
     shelves: Vec<crate::store::Category>,
     category: Option<i64>,
-    shelf_switch: Segmented,
+    dial: Entity<crate::dial::Dial>,
+    /// Options for the dial, handed over when the controls are drawn.
+    dial_labels: Option<(Vec<String>, usize)>,
     layout_switch: Segmented,
     sort_open: bool,
     sort_closed: Option<std::time::Instant>,
@@ -122,12 +127,16 @@ pub struct Library {
     shown: Vec<usize>,
     /// Indexes into `series` for Continue reading.
     shelf: Vec<usize>,
+    shelf_scroll: ScrollHandle,
+    shelf_anim: Option<Task<()>>,
     shelf_shape: (bool, bool),
     undo_count: usize,
     /// Bumped whenever the store changes. Rebuilding the library clones every series and chapter, so that only
     /// happens when this or the filter, sort, category or page changes, not on every frame.
     data_gen: u64,
-    built: Option<(u64, bool, Option<i64>, Filter, Sort)>,
+    stats: Vec<crate::store::Stats>,
+    built_data: Option<(u64, bool)>,
+    built_view: Option<(Option<i64>, Filter, Sort)>,
     unread_total: usize,
     fresh_total: usize,
     _subs: Vec<Subscription>,
@@ -139,7 +148,13 @@ impl EventEmitter<GoBrowse> for Library {}
 
 impl Library {
     pub fn new(store: Entity<Store>, registry: Entity<Registry>, cache: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
+        let dial = gpui::AppContext::new(cx, crate::dial::Dial::new);
         let subs = vec![
+            cx.subscribe(&dial, |this, _, p: &crate::dial::Picked, cx| {
+                this.category = if p.0 == 0 { None } else { this.shelves.get(p.0 - 1).map(|c| c.order) };
+                this.relayout = true;
+                cx.notify();
+            }),
             cx.observe(&store, |this, _, cx| {
                 this.data_gen += 1;
                 cx.notify();
@@ -158,7 +173,8 @@ impl Library {
         Library {
             shelves: vec![],
             category: None,
-            shelf_switch: Segmented::new(&["All"], 0),
+            dial,
+            dial_labels: None,
             filter_switch,
             layout_switch,
             updates_page: false,
@@ -190,10 +206,14 @@ impl Library {
             kept: 0,
             shown: vec![],
             shelf: vec![],
-shelf_shape: (false, false),
+            shelf_scroll: ScrollHandle::new(),
+            shelf_anim: None,
+            shelf_shape: (false, false),
             undo_count: 0,
             data_gen: 0,
-            built: None,
+            stats: vec![],
+            built_data: None,
+            built_view: None,
             unread_total: 0,
             fresh_total: 0,
             _subs: subs,
@@ -202,21 +222,21 @@ shelf_shape: (false, false),
 
     // Checks once per launch. Might need a timer if Nano stays open for days.
     fn check_for_updates(&mut self, cx: &mut Context<Self>) {
-        let targets: Vec<(Source, Value)> = {
+        let targets: Vec<(Source, Value, Arc<Vec<Value>>)> = {
             let registry = self.registry.read(cx);
-            self.store.read(cx).library().iter().filter_map(|s| Some((registry.source(&s.source)?, s.manga.clone()))).collect()
+            self.store.read(cx).library().iter().filter_map(|s| Some((registry.source(&s.source)?, s.manga.clone(), s.chapters.clone()))).collect()
         };
         if targets.is_empty() {
             return;
         }
         let total = targets.len();
         cx.spawn(async move |this, cx| {
-            for (done, (source, manga)) in targets.into_iter().enumerate() {
+            for (done, (source, manga, existing_chapters)) in targets.into_iter().enumerate() {
                 let _ = this.update(cx, |this, cx| {
                     this.checking = Some((done, total));
                     cx.notify();
                 });
-                let result = source.call(cx, "update", json!({ "manga": manga, "chapters": [], "needsDetails": false })).await;
+                let result = source.call(cx, "update", json!({ "manga": manga, "chapters": existing_chapters.as_slice(), "needsDetails": false })).await;
                 let Ok(v) = result else { continue };
                 let chapters = v["chapters"].as_array().cloned().unwrap_or_default();
                 let _ = this.update(cx, |this, cx| {
@@ -229,7 +249,7 @@ shelf_shape: (false, false),
                             let known: std::collections::HashSet<String> = s.chapters.iter().filter_map(|c| c["url"].as_str().map(str::to_string)).collect();
                             // Only when the list was known before, or a first check would download everything.
                             let fresh = if auto && s.in_library && !known.is_empty() { chapters.iter().filter(|c| c["url"].as_str().is_some_and(|u| !known.contains(u))).cloned().collect() } else { vec![] };
-                            s.chapters = chapters;
+                            s.chapters = Arc::new(chapters);
                             // Within the scanlator filter, oldest first.
                             let visible = s.visible();
                             fresh.into_iter().filter(|c: &Value| visible.iter().any(|v| v["url"] == c["url"])).rev().collect::<Vec<Value>>()
@@ -262,7 +282,7 @@ shelf_shape: (false, false),
         if s.chapters.is_empty() || !source.installed {
             return cx.emit(OpenManga { source, manga: s.manga.clone() });
         }
-        cx.emit(Resume { source, manga: s.manga.clone(), chapters: Arc::new(s.chapters.clone()), index, page });
+        cx.emit(Resume { source, manga: s.manga.clone(), chapters: s.chapters.clone(), index, page });
     }
 
     fn open(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -344,11 +364,106 @@ shelf_shape: (false, false),
         div().font_family(crate::fonts::mono()).text_size(u(13.)).font_weight(FontWeight::MEDIUM).text_color(rgb(MUTED)).child(text)
     }
 
+    fn page_continue_read(&mut self, dir: i32, cx: &mut Context<Self>) {
+        const EPS: f32 = 1.0;
+        const ANIMATION_DURATION: u64 = 16;
+
+        // Jump calculation starts here
+        let handle = self.shelf_scroll.clone();
+        let from = handle.offset().x;
+        let max_x = handle.max_offset().x;
+        let viewport_left = handle.bounds().left();
+
+        let scrolled = -f32::from(from);
+
+        // Each card's left edge in content coordinates in ascending order (0 for the first card).
+        // These don't change as you scroll, so they compare directly with `scrolled`.
+        let lefts = (0..handle.children_count())
+            .filter_map(|ix| handle.bounds_for_item(ix))
+            .map(|b| f32::from(b.left() - viewport_left));
+
+        let target = if dir > 0 {
+            // Find the next card to the right
+            lefts.clone().find(|l| *l > scrolled + EPS)
+        } else {
+            // Find the next card to the left
+            lefts.filter(|l| *l < scrolled - EPS).max_by(f32::total_cmp)
+        };
+
+        let Some(target) = target else { return };
+        let to = px(-target).clamp(-max_x, px(0.));
+
+        // If distance to move is less than a pixel, skip animation
+        if f32::from(to - from).abs() < 0.5 {
+            return;
+        }
+
+        // Animation handling starts here
+        let y = handle.offset().y;
+        let start = Instant::now();
+        let duration = Duration::from_millis(280);
+
+        // Assigning a new task drops (cancels) any animation still running
+        self.shelf_anim = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let t = (start.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.);
+                let eased = 1. - (1. - t).powi(3);
+                let x = from + (to - from) * eased;
+
+                let alive = this
+                    .update(cx, |this, cx| {
+                        this.shelf_scroll.set_offset(point(x, y));
+                        cx.notify();
+                    })
+                    .is_ok();
+
+                if !alive || t >= 1. {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(ANIMATION_DURATION))
+                    .await;
+            }
+        }));
+    }
+
+    fn continue_read_arrows(
+        id: &'static str,
+        glyph: &'static str,
+        left: bool,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Div {
+        div()
+            .absolute()
+            .when(left, |d| d.left(u(7.)))
+            .when(!left, |d| d.right(u(7.)))
+            .top_0()
+            .bottom(u(6.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .child(
+                div()
+                    .id(id)
+                    .size(u(28.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .invisible()
+                    .group_hover("continue-reading", |s| s.visible())
+                    .hover(|s| s.bg(rgb(SURFACE)))
+                    .child(div().text_size(u(22.)).text_color(rgb(TEXT)).child(glyph))
+                    .on_click(on_click),
+            )
+    }
+
     fn shelf(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let avail = self.width / crate::zoom() - 2. * PAD;
         let n = ((avail + 14.) / 314.).floor().clamp(1., 3.) as usize;
         let w = (avail - 14. * (n - 1) as f32) / n as f32;
-        let cards: Vec<AnyElement> = self.shelf.clone().into_iter().take(n).map(|ix| {
+        let cards: Vec<AnyElement> = self.shelf.clone().into_iter().take(CONTINUE_READING_SIZE).map(|ix| {
             let image = self.cover_of(ix, cx);
             let s = &self.series[ix];
             let p = s.progress.clone().unwrap_or_else(|| unreachable!());
@@ -467,8 +582,11 @@ shelf_shape: (false, false),
                 .into_any_element()
             })
             .collect();
+
         let undo_count = self.undo_count;
+
         div()
+            .w_full()
             .px(u(PAD))
             .pt(u(30.))
             .flex()
@@ -476,7 +594,50 @@ shelf_shape: (false, false),
             .gap(u(14.))
             .when(!cards.is_empty(), |d| {
                 d.child(Self::section_title("CONTINUE READING"))
-            .child(div().flex().gap(u(14.)).children(cards))
+                    .child(
+                        div()
+                            .w_full()
+                            .relative()
+                            .flex()
+                            .flex_row()
+                            .group("continue-reading")
+                            .child(
+                                // Scrollable area of continue reading
+                                div()
+                                    .id("continue-reading-scroll")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .gap(u(14.))
+                                    .pb(u(6.))
+                                    .overflow_x_scroll()
+                                    .restrict_scroll_to_axis()
+                                    .track_scroll(&self.shelf_scroll)
+                                    .children(cards),
+                            )
+                            .child(
+                                // Left arrow key
+                                Self::continue_read_arrows(
+                                    "continue-reading-prev", "‹", true,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.page_continue_read(-1, cx);
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                    }),
+                                )
+                            )
+                            .child(
+                                // Right arrow key
+                                Self::continue_read_arrows(
+                                    "continue-reading-next", "›", false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.page_continue_read(1, cx);
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                    }),
+                                )
+                            )
+                        )
             })
             .when(undo_count > 0, |d| {
                 d.child(crate::history_undo_banner(
@@ -500,28 +661,25 @@ shelf_shape: (false, false),
             .child(if self.shelves.is_empty() {
                 Self::section_title("EVERYTHING").into_any_element()
             } else {
-                self.shelf_switch
-                    .render("shelf", cx.listener(|this, i: &usize, _, cx| {
-                        this.shelf_switch.pick(*i);
-                        this.category = if *i == 0 { None } else { this.shelves.get(*i - 1).map(|c| c.order) };
-                        this.relayout = true;
-                        cx.notify();
-                    }))
-                    .into_any_element()
+                if let Some((labels, at)) = self.dial_labels.take() {
+                    self.dial.update(cx, |d, _| d.set(labels, at));
+                }
+                self.dial.clone().into_any_element()
             })
-            .child(div().ml_auto().flex().flex_wrap().gap(u(10.)).child(self.filter_switch.render("filter", cx.listener(|this, i: &usize, _, cx| {
+            .child(self.filter_switch.render("filter", cx.listener(|this, i: &usize, _, cx| {
                 this.filter_switch.pick(*i);
                 this.filter = [Filter::All, Filter::New, Filter::Done][*i];
                 this.relayout = true;
                 cx.notify();
             })))
-            .child(self.sort_menu(cx))
-            .child(self.layout_switch.render("layout", cx.listener(|this, i: &usize, _, cx| {
-                this.layout_switch.pick(*i);
-                this.as_list = *i == 1;
-                this.relayout = true;
-                cx.notify();
-            }))))
+            .child(
+                div().ml_auto().flex().flex_wrap().gap(u(10.)).child(self.sort_menu(cx)).child(self.layout_switch.render("layout", cx.listener(|this, i: &usize, _, cx| {
+                    this.layout_switch.pick(*i);
+                    this.as_list = *i == 1;
+                    this.relayout = true;
+                    cx.notify();
+                }))),
+            )
             .into_any_element()
     }
 
@@ -613,7 +771,7 @@ shelf_shape: (false, false),
         let s = &self.series[i];
         let chapter = s.progress.as_ref().map_or_else(|| format!("{} chapters", s.chapters.len()), |p| p.chapter_name.clone());
         let when = s.progress.as_ref().map_or(String::new(), |p| ago(p.at, now_ms()));
-        let unread = s.unread();
+        let unread = self.stats[i].unread;
         let row = div()
             .id(("line", i))
             .px(u(6.))
@@ -653,9 +811,10 @@ shelf_shape: (false, false),
     fn card(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let image = self.cover_of(i, cx);
         let s = &self.series[i];
+        let st = self.stats[i];
         let title = s.title().to_string();
-        let sub = match s.unread() {
-            _ if s.caught_up() => format!("Caught up · {}", s.source_name),
+        let sub = match st.unread {
+            _ if st.caught_up => format!("Caught up · {}", s.source_name),
             0 => s.source_name.clone(),
             n => format!("{n} new · {}", s.source_name),
         };
@@ -666,7 +825,7 @@ shelf_shape: (false, false),
             .flex_col()
             .gap_2()
             .cursor_pointer()
-            .child(card_cover(cover(image, &title, self.card_w, self.card_w * CARD_H / CARD_W, s.unread()), s.read_fraction(), s.caught_up()))
+            .child(card_cover(cover(image, &title, self.card_w, self.card_w * CARD_H / CARD_W, st.unread), st.read_fraction, st.caught_up))
             .child(div().text_size(u(13.5)).font_weight(FontWeight::MEDIUM).truncate().child(title))
             .child(div().mt(u(-5.)).text_size(u(12.)).text_color(rgb(FAINT)).truncate().child(sub))
             .on_click(cx.listener(move |this, _, _, cx| this.open(i, cx)))
@@ -805,24 +964,26 @@ impl Render for Library {
         let width = crate::content_width(window);
         self.width = width;
         (self.cols, self.card_w) = grid(width, PAD, GAP, CARD_W);
-let undo_count = self.store.read(cx).history_undo().len();
+        let undo_count = self.store.read(cx).history_undo().len();
         self.undo_count = undo_count;
-        let key = (self.data_gen, self.updates_page, self.category, self.filter, self.sort);
-        if self.built != Some(key) {
+        let data_key = (self.data_gen, self.updates_page);
+        if self.built_data != Some(data_key) {
             let store = self.store.read(cx);
             let area = if self.updates_page { crate::store::Area::Updates } else { crate::store::Area::Library };
             self.series = store.library().into_iter().filter(|s| !store.hides_series(area, s)).cloned().map(|mut s| {
                 // Chapters after the scanlator filter. Not saved.
-                s.chapters = s.visible();
+                s.chapters = Arc::new(s.visible());
                 s.hidden_scanlators.clear();
+                s.scanlators_chosen = true;
                 s
             }).collect();
             self.library_len = self.series.len();
-            let unread: Vec<usize> = self.series.iter().map(Series::unread).collect();
-            self.unread_total = unread.iter().sum();
-            let reading: Vec<Series> = store.history().into_iter().filter(|s| !store.hides_series(crate::store::Area::History, s)).take(3).cloned().map(|mut s| {
-                s.chapters = s.visible();
+            self.stats = self.series.iter().map(|s| s.stats_of(&s.chapters)).collect();
+            self.unread_total = self.stats.iter().map(|st| st.unread).sum();
+            let reading: Vec<Series> = store.history().into_iter().filter(|s| !store.hides_series(crate::store::Area::History, s)).take(CONTINUE_READING_SIZE).cloned().map(|mut s| {
+                s.chapters = Arc::new(s.visible());
                 s.hidden_scanlators.clear();
+                s.scanlators_chosen = true;
                 s
             }).collect();
 
@@ -830,48 +991,36 @@ let undo_count = self.store.read(cx).history_undo().len();
             if self.category.is_some_and(|o| !self.shelves.iter().any(|c| c.order == o)) {
                 self.category = None;
             }
-            let labels: Vec<String> = std::iter::once("All".to_string()).chain(self.shelves.iter().map(|c| c.name.clone())).collect();
-            let at = self.category.and_then(|o| self.shelves.iter().position(|c| c.order == o)).map_or(0, |p| p + 1);
-            self.shelf_switch.set(&labels.iter().map(String::as_str).collect::<Vec<_>>(), at);
-            let mut shown: Vec<usize> = (0..self.library_len)
-                .filter(|&i| self.category.is_none_or(|o| self.series[i].categories.contains(&o)))
-                .filter(|&i| match self.filter {
-                    Filter::All => true,
-                    Filter::New => unread[i] > 0,
-                    Filter::Done => self.series[i].caught_up(),
-                })
-                .collect();
-            match self.sort {
-                Sort::LastRead => {}
-                Sort::MostNew => shown.sort_by_key(|&i| std::cmp::Reverse(unread[i])),
-                Sort::Title => shown.sort_by_cached_key(|&i| self.series[i].title().to_lowercase()),
-            }
-            self.shown = shown;
-
-            let mut updates: Vec<(usize, usize, i64)> = self
-                .series
-                .iter()
-                .enumerate()
-                .flat_map(|(si, s)| {
-                    s.chapters.iter().take(UPDATES).enumerate().filter_map(move |(ci, c)| Some((si, ci, c["dateUpload"].as_i64().filter(|d| *d > 0)?)))
-                })
-                .collect();
-            updates.sort_by_key(|u| -u.2);
-            let updates: Vec<(usize, usize, i64)> = updates.into_iter().take(UPDATES).collect();
-            self.updates = updates.iter().map(|&(s, c, _)| (s, c)).collect();
-            self.fresh_total = if self.updates_page { self.updates.iter().filter(|(si, ci)| !self.series[*si].read_flags(&self.series[*si].chapters)[*ci]).count() } else { 0 };
-            // UTC days. Switch to local time if sources start giving hours.
-            let mut drops: Vec<Drop> = vec![];
-            for (si, ci, at) in updates {
-                let day = crate::manga::ymd(at);
-                match drops.iter_mut().find(|d| d.day == day && d.series == si) {
-                    Some(d) => d.chapters.push(ci),
-                    None => drops.push(Drop { at, day, series: si, chapters: vec![ci] }),
+            if self.updates_page {
+                let mut updates: Vec<(usize, usize, i64)> = self
+                    .series
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(si, s)| {
+                        s.chapters.iter().take(UPDATES).enumerate().filter_map(move |(ci, c)| Some((si, ci, c["dateUpload"].as_i64().filter(|d| *d > 0)?)))
+                    })
+                    .collect();
+                updates.sort_by_key(|u| -u.2);
+                let updates: Vec<(usize, usize, i64)> = updates.into_iter().take(UPDATES).collect();
+                self.updates = updates.iter().map(|&(s, c, _)| (s, c)).collect();
+                self.fresh_total = self.updates.iter().filter(|(si, ci)| !self.series[*si].read_flags(&self.series[*si].chapters)[*ci]).count();
+                // UTC days. Switch to local time if sources start giving hours.
+                let mut drops: Vec<Drop> = vec![];
+                for (si, ci, at) in updates {
+                    let day = crate::manga::ymd(at);
+                    match drops.iter_mut().find(|d| d.day == day && d.series == si) {
+                        Some(d) => d.chapters.push(ci),
+                        None => drops.push(Drop { at, day, series: si, chapters: vec![ci] }),
+                    }
                 }
+                // Chapter lists run newest first, so this puts each day's newest chapter on top.
+                drops.iter_mut().for_each(|d| d.chapters.sort());
+                self.drops = drops;
+            } else {
+                self.updates.clear();
+                self.drops.clear();
+                self.fresh_total = 0;
             }
-            // Chapter lists run newest first, so this puts each day's newest chapter on top.
-            drops.iter_mut().for_each(|d| d.chapters.sort());
-            self.drops = drops;
             // Something read from Browse without saving still belongs on the shelf.
             self.shelf = reading
                 .into_iter()
@@ -884,7 +1033,29 @@ let undo_count = self.store.read(cx).history_undo().len();
                 })
                 .collect();
 
-            self.built = Some((self.data_gen, self.updates_page, self.category, self.filter, self.sort));
+            self.built_data = Some(data_key);
+            self.built_view = None;
+        }
+        let view_key = (self.category, self.filter, self.sort);
+        if self.built_view != Some(view_key) {
+            let labels: Vec<String> = std::iter::once("All".to_string()).chain(self.shelves.iter().map(|c| c.name.clone())).collect();
+            let at = self.category.and_then(|o| self.shelves.iter().position(|c| c.order == o)).map_or(0, |p| p + 1);
+            self.dial_labels = Some((labels, at));
+            let mut shown: Vec<usize> = (0..self.library_len)
+                .filter(|&i| self.category.is_none_or(|o| self.series[i].categories.contains(&o)))
+                .filter(|&i| match self.filter {
+                    Filter::All => true,
+                    Filter::New => self.stats[i].unread > 0,
+                    Filter::Done => self.stats[i].caught_up,
+                })
+                .collect();
+            match self.sort {
+                Sort::LastRead => {}
+                Sort::MostNew => shown.sort_by_key(|&i| std::cmp::Reverse(self.stats[i].unread)),
+                Sort::Title => shown.sort_by_cached_key(|&i| self.series[i].title().to_lowercase()),
+            }
+            self.shown = shown;
+            self.built_view = Some(view_key);
         }
 
         let mut items = vec![Item::Heading];

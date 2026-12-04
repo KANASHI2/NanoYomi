@@ -3,8 +3,31 @@
 use gpui::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+mod db;
+
+mod arc_vec {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer, T: Serialize>(v: &Arc<Vec<T>>, s: S) -> Result<S::Ok, S::Error> {
+        v.as_slice().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Arc<Vec<T>>, D::Error> {
+        Vec::<T>::deserialize(d).map(Arc::new)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stats {
+    pub unread: usize,
+    pub caught_up: bool,
+    pub read_fraction: Option<f32>,
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Series {
@@ -13,7 +36,8 @@ pub struct Series {
     pub manga: Value,
     pub in_library: bool,
     pub added_at: i64,
-    pub chapters: Vec<Value>,
+    #[serde(with = "arc_vec")]
+    pub chapters: Arc<Vec<Value>>,
     pub progress: Option<Progress>,
     /// Hidden scanlators (or languages, on multi-language sources).
     #[serde(default)]
@@ -44,6 +68,8 @@ pub struct Series {
     /// Timestamp of the last explicit history clear, so sync does not resurrect older progress.
     #[serde(default)]
     pub history_cleared_at: i64,
+    #[serde(default)]
+    pub chapter_progress: std::collections::BTreeMap<String, ChapterProgress>,
 }
 
 /// A series on a tracker. Mihon's BackupTracking fields, so sync carries them unchanged.
@@ -89,6 +115,22 @@ pub struct Progress {
     pub at: i64,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+pub struct ChapterProgress {
+    pub page: usize,
+    pub pages: usize,
+}
+
+impl ChapterProgress {
+    pub fn fraction(&self) -> f32 {
+        if self.pages == 0 { 0. } else { ((self.page + 1) as f32 / self.pages as f32).min(1.) }
+    }
+
+    pub fn partial(&self) -> bool {
+        self.pages > 0 && self.page + 1 < self.pages
+    }
+}
+
 impl Series {
     pub fn new(source: String, source_name: String, manga: Value) -> Self {
         Series {
@@ -97,7 +139,7 @@ impl Series {
             manga,
             in_library: false,
             added_at: 0,
-            chapters: vec![],
+            chapters: Arc::default(),
             progress: None,
             hidden_scanlators: vec![],
             scanlators_chosen: false,
@@ -109,6 +151,7 @@ impl Series {
             tracks: vec![],
             independent_chapters: true,
             history_cleared_at: 0,
+            chapter_progress: Default::default(),
         }
     }
 
@@ -146,7 +189,8 @@ impl Series {
         self.visible().iter().position(|c| c["url"] == p.chapter_url.as_str())
     }
 
-    /// How far through the series you are, from 0 to 1. The current chapter counts by page.
+    /// How far through the series you are, from 0 to 1. The current chapter counts by page. Kept to check `stats_of` against.
+    #[cfg(test)]
     pub fn read_fraction(&self) -> Option<f32> {
         let p = self.progress.as_ref()?;
         let list = self.visible();
@@ -186,6 +230,7 @@ impl Series {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn caught_up(&self) -> bool {
         let list = self.visible();
         (self.progress.is_some() || !self.marks.is_empty()) && !list.is_empty() && self.read_flags(&list).iter().all(|r| *r)
@@ -195,10 +240,65 @@ impl Series {
         self.new_flags(&self.visible()).iter().filter(|n| **n).count()
     }
 
+    /// Single-pass unread, caught-up, and progress fraction over an already-filtered slice.
+    pub fn stats_of(&self, list: &[Value]) -> Stats {
+        let mark = |c: &Value| self.marks.get(c["url"].as_str().unwrap_or_default()).copied();
+        let latest_read = list.iter().position(|c| mark(c) == Some(true));
+        let (mut read_count, mut unread) = (0usize, 0usize);
+        for (i, c) in list.iter().enumerate() {
+            match mark(c) {
+                Some(true) => read_count += 1,
+                Some(false) => unread += 1,
+                None => unread += latest_read.is_some_and(|r| i < r) as usize,
+            }
+        }
+        let caught_up = (self.progress.is_some() || !self.marks.is_empty()) && !list.is_empty() && read_count == list.len();
+        let read_fraction = self.progress.as_ref().filter(|_| !list.is_empty()).map(|p| {
+            let partial = match list.iter().position(|c| c["url"] == p.chapter_url.as_str()) {
+                Some(i) if mark(&list[i]) != Some(true) && p.pages > 0 => ((p.page + 1) as f32 / p.pages as f32).min(1.),
+                _ => 0.,
+            };
+            ((read_count as f32 + partial) / list.len() as f32).min(1.)
+        });
+        Stats { unread, caught_up, read_fraction }
+    }
+
     /// Marks chapters read or unread by hand.
     pub fn mark(&mut self, urls: &[String], read: bool) {
         for url in urls {
             self.marks.insert(url.clone(), read);
+            if !read {
+                self.chapter_progress.remove(url);
+            }
+        }
+    }
+
+    pub fn set_progress(&mut self, p: Progress) {
+        let pages = if p.pages > 0 { p.pages } else { self.chapter_progress.get(&p.chapter_url).map_or(0, |old| old.pages) };
+        self.chapter_progress.insert(p.chapter_url.clone(), ChapterProgress { page: p.page, pages });
+        self.progress = Some(p);
+    }
+
+    pub fn clear_progress(&mut self) {
+        self.progress = None;
+        self.chapter_progress.clear();
+    }
+
+    pub fn resume_page(&self, url: &str) -> usize {
+        if self.marks.get(url) == Some(&true) {
+            return 0;
+        }
+        self.chapter_progress.get(url).filter(|p| p.partial()).map_or(0, |p| p.page)
+    }
+
+    pub fn seed_chapter_progress(&mut self) {
+        if !self.chapter_progress.is_empty() {
+            return;
+        }
+        if let Some(p) = &self.progress
+            && self.marks.get(&p.chapter_url) != Some(&false)
+        {
+            self.chapter_progress.insert(p.chapter_url.clone(), ChapterProgress { page: p.page, pages: p.pages });
         }
     }
 
@@ -211,7 +311,7 @@ impl Series {
         let Some(p) = &self.progress else { return };
         let mut list = self.visible();
         if !list.iter().any(|c| c["url"] == p.chapter_url.as_str()) {
-            list = self.chapters.clone();
+            list = self.chapters.to_vec();
         }
         let Some(r) = list.iter().position(|c| c["url"] == p.chapter_url.as_str()) else { return };
         let finished = p.pages > 0 && p.page + 1 >= p.pages;
@@ -228,7 +328,7 @@ impl Series {
     pub fn read_number(&self) -> f32 {
         let mut list = self.visible();
         if self.progress.as_ref().is_some_and(|p| !list.iter().any(|c| c["url"] == p.chapter_url.as_str())) {
-            list = self.chapters.clone();
+            list = (*self.chapters).clone();
         }
         let flags = self.read_flags(&list);
         let read: Vec<&Value> = list.iter().zip(flags).filter(|(_, r)| *r).map(|(c, _)| c).collect();
@@ -281,7 +381,7 @@ pub fn visible_chapters(chapters: &[Value], hidden: &[String]) -> Vec<Value> {
 }
 
 /// Plain settings with no side effects, changed through `edit_prefs`.
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Prefs {
     /// Unset means sized for this machine.
     #[serde(default)]
@@ -383,8 +483,9 @@ impl Nsfw {
     }
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 struct Data {
+    #[serde(default)]
     series: Vec<Series>,
     #[serde(default)]
     languages: std::collections::HashMap<String, Vec<String>>,
@@ -425,9 +526,11 @@ pub enum SyncStatus {
 
 pub struct Store {
     path: PathBuf,
+    db: Arc<Mutex<db::Db>>,
     history_undo_gen: u64,
     data: Data,
     saving: bool,
+    dirty: bool,
     pub sync_status: SyncStatus,
     /// The last tracker update that failed, shown on the series page.
     pub track_error: Option<String>,
@@ -443,23 +546,118 @@ pub fn now_ms() -> i64 {
 }
 
 impl Store {
+    /// Builds the database from a JSON copy of the library, and sets that file aside when it was the live one.
+    fn rebuild_from(src: &Path, db_path: &Path, db: &mut db::Db, set_aside: bool) -> Option<Data> {
+        let mut data = std::fs::read(src).ok().and_then(|b| {
+            serde_json::from_slice::<Data>(&b)
+                .map_err(|e| eprintln!("{}: {e}", src.display()))
+                .ok()
+        })?;
+        for s in &mut data.series {
+            s.migrate_read_marks();
+            s.seed_chapter_progress();
+        }
+        // Built beside the real file and moved in once complete, so a crash can't leave half a library.
+        let staging = db_path.with_extension("db.new");
+        let _ = std::fs::remove_file(&staging);
+        let built = {
+            let mut tmp = db::Db::new(staging.clone());
+            tmp.save(data.clone())
+        };
+        if let Err(e) = built {
+            eprintln!("{}: {e}", staging.display());
+            return Some(data);
+        }
+        if std::fs::rename(&staging, db_path).is_err() {
+            return Some(data);
+        }
+        match db.load() {
+            Ok(Some(stored)) => {
+                if set_aside {
+                    let _ = std::fs::rename(src, src.with_extension("json.pre-sqlite"));
+                }
+                Some(stored)
+            }
+            _ => Some(data),
+        }
+    }
+
+    /// Puts the last good database back, copying it over the missing one.
+    fn restore_backup(db_path: &Path, db: &mut db::Db) -> Option<Data> {
+        let backup = db_path.with_extension("db.bak");
+        std::fs::copy(&backup, db_path).ok()?;
+        *db = db::Db::new(db_path.to_path_buf());
+        match db.load() {
+            Ok(Some(data)) => {
+                eprintln!("{} restored from {}", db_path.display(), backup.display());
+                Some(data)
+            }
+            _ => {
+                *db = db::Db::new(db_path.to_path_buf());
+                let _ = std::fs::remove_file(db_path);
+                None
+            }
+        }
+    }
+
+    /// With no usable database, takes the library from the first copy that reads: library.json, the last backup, the copy kept at the upgrade.
+    fn recover(path: &Path, db_path: &Path, db: &mut db::Db) -> Data {
+        Self::rebuild_from(path, db_path, db, true)
+            .or_else(|| Self::restore_backup(db_path, db))
+            .or_else(|| Self::rebuild_from(&path.with_extension("json.pre-sqlite"), db_path, db, false))
+            .unwrap_or_default()
+    }
+
+    /// Keeps an unreadable database, and its write-ahead log so that is not applied to the next one.
+    fn set_aside(db_path: &Path) {
+        for (from, to) in [("db", "db.broken"), ("db-wal", "db.broken-wal"), ("db-shm", "db.broken-shm")] {
+            let to = db_path.with_extension(to);
+            let _ = std::fs::remove_file(&to);
+            let _ = std::fs::rename(db_path.with_extension(from), to);
+        }
+    }
+
+    /// A fresh copy of the database once per launch, so a bad one costs the last session and not the library.
+    fn keep_a_backup(db_path: &Path) {
+        let (from, to) = (db_path.to_path_buf(), db_path.with_extension("db.bak"));
+        let run = move || {
+            if let Err(e) = db::backup(&from, &to) {
+                eprintln!("backup {}: {e}", to.display());
+            }
+        };
+        if cfg!(test) {
+            run();
+        } else {
+            std::thread::spawn(run);
+        }
+    }
+
     pub fn load(path: PathBuf) -> Self {
-        let mut data: Data = std::fs::read(&path)
-            .ok()
-            .and_then(|b| {
-                serde_json::from_slice(&b)
-                    .map_err(|e| eprintln!("{}: {e}", path.display()))
-                    .ok()
-            })
-            .unwrap_or_default();
+        let db_path = path.with_extension("db");
+        let mut db = db::Db::new(db_path.clone());
+        let mut data: Data = match db.load() {
+            Ok(Some(data)) => data,
+            Ok(None) => Self::recover(&path, &db_path, &mut db),
+            Err(e) => {
+                eprintln!("{}: {e}", db_path.display());
+                db = db::Db::new(db_path.clone());
+                Self::set_aside(&db_path);
+                Self::recover(&path, &db_path, &mut db)
+            }
+        };
+        if db_path.exists() {
+            Self::keep_a_backup(&db_path);
+        }
         for s in &mut data.series {
             s.migrate_read_marks();
         }
         Store {
             history_undo_gen: 0,
             path,
+            db: Arc::new(Mutex::new(db)),
             data,
             saving: false,
+            dirty: false,
             sync_status: SyncStatus::Idle,
             track_error: None,
             update: None,
@@ -533,6 +731,11 @@ impl Store {
         let before_progress = self.data.series[ix].progress.clone();
         let out = f(&mut self.data.series[ix]);
         let s = &mut self.data.series[ix];
+        if s.progress.as_ref().map(|p| (&p.chapter_url, p.page, p.at)) != before_progress.as_ref().map(|p| (&p.chapter_url, p.page, p.at))
+            && let Some(p) = s.progress.clone()
+        {
+            s.set_progress(p);
+        }
         let after = s.read_number();
         let after_progress = s.progress.clone();
         if after > before {
@@ -920,21 +1123,45 @@ impl Store {
     }
 
     fn save_soon(&mut self, cx: &mut Context<Self>) {
+        self.dirty = true;
         if self.saving {
             return;
         }
         self.saving = true;
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
-            let Ok((path, bytes)) = this.update(cx, |s, _| {
-                s.saving = false;
-                (s.path.clone(), serde_json::to_vec(&s.data).unwrap_or_default())
-            }) else {
-                return;
-            };
-            let tmp = path.with_extension("tmp");
-            if let Err(e) = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &path)) {
-                eprintln!("save {}: {e}", path.display());
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let Ok(Some((db, snapshot))) = this.update(cx, |s, _| {
+                    if !s.dirty {
+                        s.saving = false;
+                        return None;
+                    }
+                    s.dirty = false;
+                    Some((s.db.clone(), s.data.clone()))
+                }) else {
+                    return;
+                };
+                cx.background_executor()
+                    .spawn(async move {
+                        let mut db = db.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Err(e) = db.save(snapshot) {
+                            eprintln!("save: {e}");
+                        }
+                    })
+                    .await;
+                let more = this
+                    .update(cx, |s, _| {
+                        if s.dirty {
+                            true
+                        } else {
+                            s.saving = false;
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !more {
+                    break;
+                }
             }
         })
         .detach();
@@ -948,6 +1175,7 @@ pub enum HistoryEntry {
         source: String,
         url: String,
         progress: Progress,
+        chapter_progress: std::collections::BTreeMap<String, ChapterProgress>,
         cleared_at: i64,
     },
     /// Series will be dropped by `Series::kept`, so keep the full record to re-insert on Undo.
@@ -955,19 +1183,23 @@ pub enum HistoryEntry {
 }
 
 fn take_history_entry(s: &mut Series, at: i64) -> Option<HistoryEntry> {
-    let progress = s.progress.take()?;
+    let progress = s.progress.clone()?;
+    let chapter_progress = s.chapter_progress.clone();
     let prev_cleared_at = s.history_cleared_at;
+    s.clear_progress();
     s.history_cleared_at = prev_cleared_at.max(at).max(progress.at);
     if s.kept() {
         Some(HistoryEntry::Progress {
             source: s.source.clone(),
             url: s.url().to_string(),
             progress,
+            chapter_progress,
             cleared_at: prev_cleared_at,
         })
     } else {
         let mut snapshot = s.clone();
         snapshot.progress = Some(progress);
+        snapshot.chapter_progress = chapter_progress;
         snapshot.history_cleared_at = prev_cleared_at;
         Some(HistoryEntry::Dropped(Box::new(snapshot)))
     }
@@ -994,22 +1226,25 @@ pub(crate) fn clear_all_progress(series: &mut [Series], at: i64) -> Vec<HistoryE
 
 pub(crate) fn restore_progress_entries(series: &mut Vec<Series>, saved: Vec<HistoryEntry>) {
     for entry in saved {
-        let (source, url, progress, cleared_at, dropped) = match entry {
+        let (source, url, progress, chapter_progress, cleared_at, dropped) = match entry {
             HistoryEntry::Progress {
                 source,
                 url,
                 progress,
+                chapter_progress,
                 cleared_at,
-            } => (source, url, progress, cleared_at, None),
+            } => (source, url, progress, chapter_progress, cleared_at, None),
             HistoryEntry::Dropped(mut old) => {
                 let Some(progress) = old.progress.take() else {
                     continue;
                 };
+                let chapter_progress = std::mem::take(&mut old.chapter_progress);
                 let cleared_at = old.history_cleared_at;
                 (
                     old.source.clone(),
                     old.url().to_string(),
                     progress,
+                    chapter_progress,
                     cleared_at,
                     Some(old),
                 )
@@ -1021,12 +1256,14 @@ pub(crate) fn restore_progress_entries(series: &mut Vec<Series>, saved: Vec<Hist
         {
             Some(s) if s.progress.is_none() => {
                 s.progress = Some(progress);
+                s.chapter_progress = chapter_progress;
                 s.history_cleared_at = cleared_at;
             }
             Some(_) => {} // read again after clearing; keep the newer progress
             None => {
                 if let Some(mut old) = dropped {
                     old.progress = Some(progress);
+                    old.chapter_progress = chapter_progress;
                     old.history_cleared_at = cleared_at;
                     series.push(*old);
                 }
@@ -1066,11 +1303,11 @@ mod tests {
     #[test]
     fn read_number_survives_unnumbered_and_hidden_chapters() {
         let mut s = Series::new("1".into(), "S".into(), json!({ "url": "/m" }));
-        s.chapters = (0..5).rev().map(|i| json!({ "url": format!("/c{i}"), "chapterNumber": -1.0 })).collect();
+        s.chapters = Arc::new((0..5).rev().map(|i| json!({ "url": format!("/c{i}"), "chapterNumber": -1.0 })).collect());
         s.mark(&["/c0".into(), "/c1".into()], true);
         s.progress = Some(Progress { chapter_url: "/c2".into(), chapter_name: "".into(), page: 0, pages: 2, at: 0 });
         assert_eq!(s.read_number(), 2.);
-        s.chapters[3] = json!({ "url": "/c1", "chapterNumber": -1.0, "name": "Chapter 7" });
+        Arc::make_mut(&mut s.chapters)[3] = json!({ "url": "/c1", "chapterNumber": -1.0, "name": "Chapter 7" });
         assert_eq!(s.read_number(), 7.);
         s.marks.clear();
         s.progress = Some(Progress { chapter_url: "/gone".into(), chapter_name: "Ch. 9".into(), page: 1, pages: 2, at: 0 });
@@ -1081,7 +1318,7 @@ mod tests {
     fn unread_counts_chapters_newer_than_the_latest_read() {
         let mut s = Series::new("1".into(), "S".into(), json!({ "url": "/m" }));
         s.in_library = true;
-        s.chapters = (0..5).rev().map(|i| json!({ "url": format!("/c{i}") })).collect();
+        s.chapters = Arc::new((0..5).rev().map(|i| json!({ "url": format!("/c{i}") })).collect());
         assert_eq!(s.unread(), 0);
         s.mark(&["/c1".into()], true);
         s.progress = Some(Progress { chapter_url: "/c1".into(), chapter_name: "".into(), page: 0, pages: 2, at: 0 });
@@ -1140,7 +1377,7 @@ mod tests {
     #[test]
     fn marks_determine_read_state_independently_of_progress() {
         let mut s = Series::new("1".into(), "S".into(), json!({ "url": "/m" }));
-        s.chapters = (0..5).rev().map(|i| json!({ "url": format!("/c{i}") })).collect();
+        s.chapters = Arc::new((0..5).rev().map(|i| json!({ "url": format!("/c{i}") })).collect());
         s.mark(&["/c1".into(), "/c0".into()], true);
         s.progress = Some(Progress { chapter_url: "/c2".into(), chapter_name: "".into(), page: 0, pages: 4, at: 0 });
         assert_eq!(s.read_flags(&s.chapters), [false, false, false, true, true]); // c4 c3 c2 c1 c0
@@ -1163,7 +1400,7 @@ mod tests {
     fn chapters_are_marked_independently() {
         let mut s = Series::new("1".into(), "S".into(), json!({ "url": "/m" }));
         s.in_library = true;
-        s.chapters = (1..=10).rev().map(|i| json!({ "url": format!("/c{i}"), "chapterNumber": i as f64 })).collect();
+        s.chapters = Arc::new((1..=10).rev().map(|i| json!({ "url": format!("/c{i}"), "chapterNumber": i as f64 })).collect());
 
         // Jumping to chapter 10 and finishing it marks only chapter 10 read.
         s.mark(&["/c10".into()], true);
@@ -1224,6 +1461,45 @@ mod tests {
             vec!["B".to_string(), "Unknown".to_string()]
         );
         assert!(default_hidden(&[], None).is_empty());
+    }
+
+    #[test]
+    fn stats_of_matches_individual_methods() {
+        let mut s = Series::new("1".into(), "S".into(), json!({ "url": "/m" }));
+        let assert_parity = |s: &Series| {
+            let mut copy = s.clone();
+            copy.chapters = Arc::new(s.visible());
+            copy.hidden_scanlators.clear();
+            copy.scanlators_chosen = true;
+            assert_eq!(
+                copy.stats_of(&copy.chapters),
+                Stats { unread: copy.unread(), caught_up: copy.caught_up(), read_fraction: copy.read_fraction() }
+            );
+        };
+        assert_parity(&s);
+        s.chapters = Arc::new((0..5).rev().map(|i| json!({ "url": format!("/c{i}") })).collect());
+        s.scanlators_chosen = true;
+        assert_parity(&s);
+        s.progress = Some(Progress { chapter_url: "/c2".into(), chapter_name: "".into(), page: 0, pages: 4, at: 0 });
+        assert_parity(&s);
+        s.mark(&["/c4".into(), "/c3".into()], true);
+        s.mark(&["/c0".into()], false);
+        assert_parity(&s);
+        s.mark(&["/c2".into(), "/c0".into()], true);
+        assert_parity(&s);
+        s.progress = Some(Progress { chapter_url: "/c4".into(), chapter_name: "".into(), page: 1, pages: 2, at: 0 });
+        s.marks.clear();
+        assert_parity(&s);
+    }
+
+    #[test]
+    fn arc_vec_json_round_trip() {
+        let mut s = Series::new("1".into(), "S".into(), json!({ "url": "/m" }));
+        s.chapters = Arc::new(vec![json!({ "url": "/c1", "memo": { "k": "v" } })]);
+        let encoded = serde_json::to_string(&s).unwrap();
+        assert!(encoded.contains(r#""chapters":[{"#));
+        let decoded: Series = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.chapters.as_ref(), s.chapters.as_ref());
     }
 
     #[test]
@@ -1300,6 +1576,25 @@ mod tests {
             Some("/c2")
         );
     }
+
+    #[test]
+    fn chapter_progress_is_per_chapter() {
+        let p = ChapterProgress { page: 11, pages: 30 };
+        assert!(p.partial());
+        assert!(!ChapterProgress { page: 29, pages: 30 }.partial());
+
+        let mut s = Series::new("1".into(), "S".into(), json!({ "url": "/m" }));
+        s.set_progress(Progress { chapter_url: "/c1".into(), chapter_name: "Ch. 1".into(), page: 11, pages: 30, at: 100 });
+        assert_eq!(s.resume_page("/c1"), 11);
+        s.mark(&["/c1".into()], false);
+        assert!(s.chapter_progress.is_empty());
+        assert_eq!(s.resume_page("/c1"), 0);
+
+        s.set_progress(Progress { chapter_url: "/c2".into(), chapter_name: "Ch. 2".into(), page: 5, pages: 20, at: 200 });
+        let mut list = vec![s];
+        clear_all_progress(&mut list, 300);
+        assert!(list[0].chapter_progress.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -1314,4 +1609,148 @@ fn prefs_read_from_old_files() {
             .unwrap()
             .contains(r#""vertical_reader":true"#)
     );
+}
+
+#[cfg(test)]
+#[test]
+fn the_old_json_library_moves_into_sqlite_once() {
+    let dir = std::env::temp_dir().join(format!("nano-move-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let json = dir.join("library.json");
+    let mut s = Series::new("1".into(), "S".into(), serde_json::json!({ "url": "/m", "title": "T" }));
+    s.in_library = true;
+    s.chapters = Arc::new(vec![serde_json::json!({ "url": "/c1" })]);
+    let data = Data { series: vec![s], ..Default::default() };
+    std::fs::write(&json, serde_json::to_vec(&data).unwrap()).unwrap();
+
+    let store = Store::load(json.clone());
+    assert_eq!(store.all_series().len(), 1);
+    assert!(dir.join("library.db").exists());
+    assert!(!json.exists() && dir.join("library.json.pre-sqlite").exists());
+
+    let again = Store::load(json);
+    assert_eq!(again.all_series()[0].chapters.len(), 1);
+    assert!(again.all_series()[0].in_library);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore]
+fn sqlite_matches_json_on_a_real_library() {
+    use std::time::Instant;
+    let src: PathBuf = std::env::var_os("NANO_BENCH_FILE").expect("set NANO_BENCH_FILE").into();
+    let dir = std::env::temp_dir().join(format!("nano-real-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let json = dir.join("library.json");
+    std::fs::copy(&src, &json).unwrap();
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+
+    let t = Instant::now();
+    let mut expected: Data = serde_json::from_slice(&std::fs::read(&json).unwrap()).unwrap();
+    for s in &mut expected.series {
+        s.migrate_read_marks();
+    }
+    println!("BENCH json_load_ms {:.1}", ms(t));
+    let want = serde_json::to_value(&expected.series).unwrap();
+
+    let t = Instant::now();
+    let first = Store::load(json.clone());
+    println!("BENCH migrate_ms {:.1}", ms(t));
+    assert_eq!(serde_json::to_value(first.all_series()).unwrap(), want, "migrated library differs");
+    drop(first);
+
+    let t = Instant::now();
+    let second = Store::load(json.clone());
+    println!("BENCH sqlite_load_ms {:.1}", ms(t));
+    assert_eq!(serde_json::to_value(second.all_series()).unwrap(), want, "reloaded library differs");
+    drop(second);
+
+    let json_bytes = std::fs::metadata(dir.join("library.json.pre-sqlite")).unwrap().len();
+    let db_bytes = std::fs::metadata(dir.join("library.db")).unwrap().len();
+    println!("BENCH json_bytes {json_bytes} db_bytes {db_bytes}");
+
+    // Reading on in one series, saved the old way and the new way.
+    let mut db = db::Db::new(dir.join("library.db"));
+    let mut data = db.load().unwrap().unwrap();
+    let p = data.series.iter().position(|s| s.progress.is_some()).unwrap_or(0);
+    data.series[p].progress = Some(Progress { chapter_url: "/x".into(), chapter_name: "x".into(), page: 7, pages: 9, at: 1 });
+    let t = Instant::now();
+    let rows = db.save(data.clone()).unwrap();
+    println!("BENCH sqlite_one_change_save_ms {:.2} rows {rows}", ms(t));
+    let t = Instant::now();
+    let rows = db.save(data.clone()).unwrap();
+    println!("BENCH sqlite_no_change_save_ms {:.2} rows {rows}", ms(t));
+    let t = Instant::now();
+    std::fs::write(dir.join("old.json"), serde_json::to_vec(&data).unwrap()).unwrap();
+    println!("BENCH json_save_ms {:.2}", ms(t));
+}
+
+#[cfg(test)]
+fn migrated(name: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("nano-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let json = dir.join("library.json");
+    let mut s = Series::new("1".into(), "S".into(), serde_json::json!({ "url": "/m", "title": "T" }));
+    s.in_library = true;
+    s.chapters = Arc::new(vec![serde_json::json!({ "url": "/c1" })]);
+    std::fs::write(&json, serde_json::to_vec(&Data { series: vec![s], ..Default::default() }).unwrap()).unwrap();
+    drop(Store::load(json.clone()));
+    (dir, json)
+}
+
+#[cfg(test)]
+fn wreck(dir: &Path) {
+    std::fs::write(dir.join("library.db"), vec![0xAB; 4096]).unwrap();
+    let _ = std::fs::remove_file(dir.join("library.db-wal"));
+    let _ = std::fs::remove_file(dir.join("library.db-shm"));
+}
+
+#[cfg(test)]
+#[test]
+fn a_broken_database_comes_back_from_the_last_backup() {
+    let (dir, json) = migrated("from-backup");
+    assert!(dir.join("library.db.bak").exists(), "the first launch keeps a backup");
+    // Something done after the upgrade, then another backup, then the database breaks.
+    let mut db = db::Db::new(dir.join("library.db"));
+    let mut data = db.load().unwrap().unwrap();
+    data.series[0].added_at = 42;
+    db.save(data).unwrap();
+    drop(db);
+    db::backup(&dir.join("library.db"), &dir.join("library.db.bak")).unwrap();
+    wreck(&dir);
+
+    let store = Store::load(json);
+    assert_eq!(store.all_series().len(), 1);
+    assert_eq!(store.all_series()[0].added_at, 42, "newer than the copy kept at the upgrade");
+    assert!(dir.join("library.db.broken").exists());
+}
+
+#[cfg(test)]
+#[test]
+fn without_a_backup_it_falls_back_to_the_copy_kept_at_the_upgrade() {
+    let (dir, json) = migrated("from-snapshot");
+    std::fs::remove_file(dir.join("library.db.bak")).unwrap();
+    wreck(&dir);
+
+    let store = Store::load(json.clone());
+    assert_eq!(store.all_series().len(), 1);
+    assert!(store.all_series()[0].in_library);
+    assert!(dir.join("library.db.broken").exists());
+    assert!(dir.join("library.json.pre-sqlite").exists(), "the snapshot stays for next time");
+    assert!(!json.exists());
+    drop(store);
+    assert_eq!(Store::load(json).all_series().len(), 1, "the rebuilt database loads");
+}
+
+#[cfg(test)]
+#[test]
+fn with_nothing_left_it_starts_empty_instead_of_failing() {
+    let (dir, json) = migrated("nothing-left");
+    std::fs::remove_file(dir.join("library.db.bak")).unwrap();
+    std::fs::remove_file(dir.join("library.json.pre-sqlite")).unwrap();
+    wreck(&dir);
+    assert!(Store::load(json).all_series().is_empty());
 }

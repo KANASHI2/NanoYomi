@@ -1,0 +1,25 @@
+<!-- A per-user install with no admin prompt or wizard, adding Start menu and desktop shortcuts -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Nano" Manufacturer="Nano" Version="$(var.Version)" UpgradeCode="3F521A68-0914-47DB-8B89-AA42952D8E5C" Scope="perUser" Language="1033">
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of Nano is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="Nano.ico" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="Nano.ico" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Nano">
+          <Files Include="$(var.Source)\**" />
+          <Component Id="Shortcuts" Guid="*">
+            <Shortcut Id="StartMenuShortcut" Name="Nano" Description="Manga reader" Directory="ProgramMenuFolder" Target="[INSTALLFOLDER]nano-reader.exe" WorkingDirectory="INSTALLFOLDER" Icon="Nano.ico" />
+            <Shortcut Id="DesktopShortcut" Name="Nano" Description="Manga reader" Directory="DesktopFolder" Target="[INSTALLFOLDER]nano-reader.exe" WorkingDirectory="INSTALLFOLDER" Icon="Nano.ico" />
+            <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+            <RegistryValue Root="HKCU" Key="Software\Nano" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+  </Package>
+</Wix>
