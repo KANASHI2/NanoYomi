@@ -421,6 +421,19 @@ impl Series {
     }
 }
 
+/// Whether the extension saved its own data here.
+pub fn has_memo(memo: &Value) -> bool {
+    memo.as_object().is_some_and(|m| !m.is_empty())
+}
+
+/// `saved` with the id from `found`, if they differ.
+pub fn with_found_id(saved: &Value, found: &Value) -> Option<Value> {
+    let memo = Some(&found["memo"]).filter(|m| has_memo(m) && **m != saved["memo"])?;
+    let mut manga = saved.clone();
+    manga["memo"] = memo.clone();
+    Some(manga)
+}
+
 pub fn scanlator(c: &Value) -> &str {
     c["scanlator"].as_str().filter(|s| !s.is_empty()).unwrap_or("Unknown")
 }
@@ -1738,6 +1751,17 @@ pub fn ago(ms: i64, now: i64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_search_results_id_replaces_a_wrong_one() {
+        let saved = json!({ "url": "/m", "title": "Saved", "memo": { "id": "wrong" } });
+        let found = |memo: Value| json!({ "url": "/m", "title": "Found", "memo": memo });
+        let fixed = with_found_id(&saved, &found(json!({ "id": "right" }))).unwrap();
+        assert_eq!(fixed, json!({ "url": "/m", "title": "Saved", "memo": { "id": "right" } }));
+        assert!(with_found_id(&fixed, &found(json!({ "id": "right" }))).is_none());
+        assert!(with_found_id(&saved, &found(json!({}))).is_none());
+        assert!(with_found_id(&json!({ "url": "/m" }), &found(json!({ "id": "right" }))).is_some());
+    }
 
     #[test]
     fn relative_times() {

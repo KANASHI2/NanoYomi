@@ -1,6 +1,6 @@
 //! SyncYomi sync. Nano only changes its own fields, so everything else on the server survives.
 
-use crate::store::{Category, Progress, Series, Store, Track, category_id_from_order, category_order_from_id, now_ms};
+use crate::store::{Category, Progress, Series, Store, Track, category_id_from_order, category_order_from_id, has_memo, now_ms};
 use gpui::{App, Entity};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -311,6 +311,7 @@ const M_FAVORITE: u32 = 100;
 const M_HISTORY: u32 = 104;
 const M_MODIFIED: u32 = 106;
 const M_VERSION: u32 = 109;
+const M_MEMO: u32 = 112;
 const C_URL: u32 = 1;
 const C_NAME: u32 = 2;
 const C_SCANLATOR: u32 = 3;
@@ -322,6 +323,7 @@ const C_NUMBER: u32 = 9;
 const C_ORDER: u32 = 10;
 const C_MODIFIED: u32 = 11;
 const C_VERSION: u32 = 12;
+const C_MEMO: u32 = 13;
 const M_TRACKING: u32 = 18;
 const T_SYNC_ID: u32 = 1;
 const T_LIBRARY_ID: u32 = 2;
@@ -380,6 +382,17 @@ impl Raw {
     }
 }
 
+/// The extension's own data, such as a site id.
+fn memo_of(m: &Msg, field: u32) -> Option<Value> {
+    serde_json::from_str(&m.str(field)).ok().filter(has_memo)
+}
+
+fn put_memo(m: &mut Msg, field: u32, memo: &Value) {
+    if has_memo(memo) {
+        m.set_str(field, &memo.to_string());
+    }
+}
+
 fn new_manga(s: &Series) -> Msg {
     let mut m = Msg::default();
     let text = |k: &str| s.manga[k].as_str().unwrap_or("").to_string();
@@ -395,6 +408,7 @@ fn new_manga(s: &Series) -> Msg {
         m.0.push((M_GENRE, Val::Bytes(g.as_bytes().to_vec())));
     }
     m.set_int(M_STATUS, s.manga["status"].as_i64().unwrap_or(0));
+    put_memo(&mut m, M_MEMO, &s.manga["memo"]);
     m
 }
 
@@ -408,6 +422,7 @@ fn new_chapter(c: &Value, order: usize) -> Msg {
     m.set_int(C_UPLOAD, c["dateUpload"].as_i64().unwrap_or(0));
     m.set(C_NUMBER, Val::Fixed32((c["chapterNumber"].as_f64().unwrap_or(-1.) as f32).to_bits()));
     m.set_int(C_ORDER, order as i64);
+    put_memo(&mut m, C_MEMO, &c["memo"]);
     m
 }
 
@@ -426,6 +441,9 @@ fn outgoing_since(
 ) -> (Msg, Raw) {
     let secs = now / 1000;
     let mut raw = raw.unwrap_or_else(|| Raw { manga: new_manga(s), chapters: HashMap::new() });
+    if memo_of(&raw.manga, M_MEMO).is_none() {
+        put_memo(&mut raw.manga, M_MEMO, &s.manga["memo"]);
+    }
     if old.is_none_or(|o| o.in_library != s.in_library) {
         let m = &mut raw.manga;
         m.set_int(M_FAVORITE, s.in_library as i64);
@@ -619,6 +637,9 @@ fn incoming_from(
     };
     let mut raw = raw.unwrap_or_default();
     let s = &mut series[ix];
+    if let Some(memo) = memo_of(m, M_MEMO) {
+        s.manga["memo"] = memo;
+    }
     let synced = if v1 { s.sync1.is_some() } else { s.sync.is_some() };
     let had = |field| -> HashSet<String> { raw.chapters.iter().filter(|(_, c)| synced && c.bool(field) == Some(true)).map(|(url, _)| url.clone()).collect() };
     let (had_read, had_bookmark) = (had(C_READ), had(C_BOOKMARK));
@@ -628,7 +649,7 @@ fn incoming_from(
         list.sort_by_key(|c| c.int(C_ORDER));
         s.chapters = Arc::new(
             list.iter()
-                .map(|c| json!({ "url": c.str(C_URL), "name": c.str(C_NAME), "scanlator": c.str(C_SCANLATOR), "chapterNumber": c.f32(C_NUMBER), "dateUpload": c.int(C_UPLOAD) }))
+                .map(|c| json!({ "url": c.str(C_URL), "name": c.str(C_NAME), "scanlator": c.str(C_SCANLATOR), "chapterNumber": c.f32(C_NUMBER), "dateUpload": c.int(C_UPLOAD), "memo": memo_of(c, C_MEMO).unwrap_or_else(|| json!({})) }))
                 .collect(),
         );
     }
@@ -981,6 +1002,7 @@ async fn v1_pass(store: &Entity<Store>, cfg: &mut Config, cx: &mut gpui::AsyncAp
 /// Uses the snapshot when there's nothing to send, and a merge when there is.
 pub fn run(store: Entity<Store>, cx: &mut App) {
     let Some(cfg) = store.update(cx, |s, cx| s.start_sync(cx)) else { return };
+    store.update(cx, |s, cx| s.restore_memos_once(cx));
     cx.spawn(async move |cx| {
         let mut cfg = cfg;
         let result: Result<usize, String> = async {
@@ -1067,6 +1089,7 @@ fn category_msg(c: &crate::store::Category, version: i64) -> Msg {
 fn backup_manga(s: &Series, raw: Option<Raw>, categories: &[Category]) -> Msg {
     let Raw { manga, chapters } = raw.unwrap_or_else(|| Raw { manga: new_manga(s), chapters: HashMap::new() });
     let mut m = manga.without(&[M_CATEGORIES, M_CHAPTERS, M_HISTORY]);
+    put_memo(&mut m, M_MEMO, &s.manga["memo"]);
     m.set_int(M_FAVORITE, s.in_library as i64);
     if s.added_at > 0 {
         m.set_int(M_ADDED, s.added_at);
@@ -1088,6 +1111,7 @@ fn backup_manga(s: &Series, raw: Option<Raw>, categories: &[Category]) -> Msg {
     for (i, c) in s.chapters.iter().enumerate() {
         let url = c["url"].as_str().unwrap_or("");
         let mut ch = chapters.get(url).cloned().unwrap_or_else(|| new_chapter(c, i));
+        put_memo(&mut ch, C_MEMO, &c["memo"]);
         ch.set_int(C_READ, read[i] as i64);
         ch.set_int(C_BOOKMARK, s.bookmarks.contains(url) as i64);
         if let Some(p) = p.filter(|p| p.chapter_url == url) {
@@ -1265,7 +1289,28 @@ fn v1_merge(series: &[Series], remote: &Msg, now: i64, categories: &[Category]) 
     (body, sent)
 }
 
+/// Fills in dropped ids from the phone's copies.
+fn restore_memos(series: &mut [Series], dir: &Path) {
+    for s in series.iter_mut().filter(|s| s.sync.is_some()) {
+        if let Some(memo) = Raw::load(dir, &s.source, s.url()).and_then(|raw| memo_of(&raw.manga, M_MEMO)) {
+            s.manga["memo"] = memo;
+        }
+    }
+}
+
 impl Store {
+    fn restore_memos_once(&mut self, cx: &mut gpui::Context<Self>) {
+        let dir = self.sync_dir();
+        let done = dir.join("memos-restored");
+        if done.exists() {
+            return;
+        }
+        self.edit_series(cx, |series| restore_memos(series, &dir));
+        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&done, "")) {
+            eprintln!("sync: save {}: {e}", done.display());
+        }
+    }
+
     fn sync_dirty(&self) -> bool {
         let categories = self.categories();
         self.categories_changed() || !self.deleted_category_uids().is_empty() || categories.iter().any(|c| c.modified == 0) || self.all_series().iter().any(|s| dirty(s, &categories))
@@ -1886,6 +1931,48 @@ mod tests {
         assert!(back.bookmarks.contains("/c3"));
         assert_eq!(back.tracks.len(), 1);
         assert_eq!(back.chapters.len(), 4);
+    }
+
+    #[test]
+    fn source_ids_survive_a_backup_and_a_sync() {
+        let id = json!({ "id": "66f1" });
+        let mut s = series();
+        s.in_library = true;
+        s.manga["memo"] = id.clone();
+        Arc::make_mut(&mut s.chapters)[0]["memo"] = json!({ "c": 1 });
+        for m in [backup_manga(&s, None, &categories()), outgoing(&s, None, 1000, &categories()).0] {
+            // Mihon's field number
+            assert_eq!(m.str(112), r#"{"id":"66f1"}"#);
+            let mut list = vec![];
+            incoming(&mut list, &m, None, &HashMap::new(), false, &categories()).unwrap();
+            assert_eq!(list[0].manga["memo"], id);
+        }
+        let mut list = vec![];
+        incoming(&mut list, &backup_manga(&s, None, &categories()), None, &HashMap::new(), false, &categories()).unwrap();
+        assert!(list[0].chapters.iter().any(|c| c["memo"] == json!({ "c": 1 })));
+
+        let mut wrong = series();
+        wrong.manga["memo"] = json!({ "id": "other" });
+        let mut list = vec![wrong];
+        restore_series(&mut list, &[backup_manga(&s, None, &categories())], &HashMap::new(), &categories());
+        assert_eq!(list[0].manga["memo"], id);
+        restore_series(&mut list, &[backup_manga(&series(), None, &categories())], &HashMap::new(), &categories());
+        assert_eq!(list[0].manga["memo"], id);
+    }
+
+    #[test]
+    fn dropped_ids_come_back_from_the_phones_copy() {
+        let dir = std::env::temp_dir().join(format!("nano-memos-{}", std::process::id()));
+        let mut s = series();
+        s.manga["memo"] = json!({ "id": "66f1" });
+        Raw { manga: new_manga(&s), chapters: HashMap::new() }.save(&dir, &s.source, s.url());
+        let mut synced = series();
+        synced.sync = Some(Meta::default());
+        let mut list = vec![synced, series()];
+        restore_memos(&mut list, &dir);
+        assert_eq!(list[0].manga["memo"], json!({ "id": "66f1" }));
+        assert!(list[1].manga["memo"].is_null(), "never synced");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

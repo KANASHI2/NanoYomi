@@ -257,7 +257,11 @@ impl MangaView {
             return; // extension's gone, so show what was saved
         }
         let saved = self.store.read(cx).get(&self.source.id, self.url()).map(|s| s.manga.clone());
-        let request = json!({ "manga": saved.as_ref().unwrap_or(&self.manga), "chapters": &*self.chapters });
+        // The saved id may be missing or wrong
+        let request = match saved.as_ref().and_then(|s| crate::store::with_found_id(s, &self.manga)) {
+            Some(manga) => json!({ "manga": manga, "chapters": [] }),
+            None => json!({ "manga": saved.as_ref().unwrap_or(&self.manga), "chapters": &*self.chapters }),
+        };
         let source = self.source.clone();
         self.updating = true;
         self.failed = false;
