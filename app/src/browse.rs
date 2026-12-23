@@ -406,6 +406,12 @@ impl Render for Browse {
                 .border_color(rgb(LINE))
                 .flex()
                 .flex_col()
+                .capture_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                    if ev.keystroke.key == "enter" && !this.filter_inputs.values().any(|i| i.read(cx).is_composing()) {
+                        this.apply_filters(cx);
+                        cx.stop_propagation();
+                    }
+                }))
                 .child(div().px(u(24.)).pt(u(24.)).pb(u(12.)).flex().items_center().child(div().flex_1().text_size(u(17.)).font_weight(FontWeight::SEMIBOLD).child("Filters")).child(
                     small_button("filters-close", "Close", false).on_click(cx.listener(|this, _, _, cx| {
                         this.filters_open = false;
