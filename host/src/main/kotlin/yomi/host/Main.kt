@@ -152,6 +152,7 @@ class Host {
                     req["needsChapters"]?.jsonPrimitive?.booleanOrNull ?: true,
                 )
                 buildJsonObject {
+                    movedTo(input, u.manga)?.let { put("siteUrl", it) }
                     // Like Mihon, never take the URL from details. Some return an empty one.
                     u.manga.url = input.url
                     if (runCatching { u.manga.title }.isFailure) u.manga.title = input.title
@@ -358,6 +359,10 @@ private fun chapterFrom(o: JsonObject) = SChapter.create().apply {
     date_upload = o["dateUpload"]?.jsonPrimitive?.long ?: 0
     (o["memo"] as? JsonObject)?.let { memo = it }
 }
+
+/** The new address, unless the source uses hidden ids. */
+internal fun movedTo(asked: SManga, found: SManga): String? =
+    runCatching { found.url }.getOrNull()?.takeIf { it.isNotBlank() && it != asked.url && found.memo.isEmpty() }
 
 internal fun otherApostrophe(query: String) = when {
     '\'' in query -> query.replace('\'', '\u2019')
