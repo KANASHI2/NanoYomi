@@ -341,6 +341,9 @@ pub async fn call(host: &Arc<Host>, cx: &mut AsyncApp, op: &str, params: Value) 
 /// Shown when a site wants a sign-in or its own check. Browse and the series page offer to open the site.
 pub const NEEDS_SITE: &str = "The site wants you signed in or checked first. Open it, finish there, then try again.";
 
+/// Shown when the site check was closed before it passed.
+pub const CHECK_CLOSED: &str = "Verification was cancelled";
+
 /// Host errors arrive as Java exceptions with a stack trace. Keep the message.
 fn readable(e: &str) -> String {
     let line = e.lines().next().unwrap_or("").trim();
@@ -477,7 +480,7 @@ async fn call_raw_inner(host: &Arc<Host>, cx: &mut AsyncApp, op: &str, params: V
                     other => other.map_err(|e| e.to_string()),
                 }
             } else {
-                Err("Verification was cancelled".into())
+                Err(CHECK_CLOSED.into())
             }
         }
         other => other.map_err(|e| e.to_string()),
