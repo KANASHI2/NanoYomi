@@ -506,6 +506,20 @@ impl Render for Settings {
             "Pages is a folder of images, as Mihon keeps them. CBZ is one archive per chapter. Applies to new downloads, and both read the same.",
             div().child(format_chip("format-pages", "Pages", crate::downloads::Format::Pages, self.store.clone())).child(format_chip("format-cbz", "CBZ", crate::downloads::Format::Cbz, self.store.clone())),
         );
+        let (at_once, pages_at_once) = { let p = self.store.read(cx).prefs(); (p.download_sources.unwrap_or(crate::downloads::DEFAULT_SOURCES), p.download_pages.unwrap_or(crate::downloads::DEFAULT_PAGES)) };
+        let unlimited = at_once == 0;
+        let set_sources = { let store = self.store.clone(); move |n: u32, cx: &mut gpui::App| set_downloads(&store, cx, |p| p.download_sources = Some(n)) };
+        let set_pages = { let store = self.store.clone(); move |n: u32, cx: &mut gpui::App| set_downloads(&store, cx, |p| p.download_pages = Some(n)) };
+        let shown = if unlimited { crate::downloads::DEFAULT_SOURCES } else { at_once };
+        let toggle = { let set = set_sources.clone(); move |cx: &mut gpui::App| set(if unlimited { shown } else { 0 }, cx) };
+        let sources_limit = row(
+            "Sources at once",
+            "How many sources download side by side.",
+            div()
+                .child(small_button("sources-unlimited", "No limit", unlimited).on_click(move |_, _, cx| toggle(cx)))
+                .child(stepper("sources", shown, 10, unlimited, set_sources)),
+        );
+        let pages_limit = row("Pages at once", "How many pages each source downloads together.", div().child(stepper("pages", pages_at_once, 15, false, set_pages)));
         let badge_on = self.store.read(cx).prefs().download_badge;
         let badge_chip = |id: &'static str, label: &'static str, value: bool| {
             let store = self.store.clone();
@@ -1079,6 +1093,7 @@ impl Render for Settings {
             ],
             3 => vec![
                 section("Downloads", "", many(vec![downloads, location, kind, badge])),
+                section("Download speed", "Lower these if a site starts refusing downloads.", many(vec![sources_limit, pages_limit])),
                 section("Storage", "", many(vec![storage, pages])),
             ],
             4 => vec![
@@ -1286,11 +1301,42 @@ fn action(id: impl Into<gpui::ElementId>, icon: &'static str, text: &'static str
         .child(text)
 }
 
+/// A number with a minus and a plus. Faded when unused.
+fn stepper(id: &'static str, n: u32, max: u32, faded: bool, set: impl Fn(u32, &mut gpui::App) + Clone + 'static) -> gpui::Div {
+    let side = |i: usize, icon: &'static str, to: u32| {
+        let set = set.clone();
+        let ends = !faded && !(1..=max).contains(&to);
+        div()
+            .id((id, i))
+            .w(u(34.))
+            .h_full()
+            .rounded(u(15.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(gpui::svg().path(icon).size(u(14.)).text_color(rgb(MUTED)))
+            .when(ends, |d| d.opacity(0.35))
+            .when(!ends, |d| d.cursor_pointer().hover(|s| s.bg(rgb(HOVER))).on_click(move |_, _, cx| set(if faded { n } else { to }, cx)))
+    };
+    div()
+        .h(u(30.))
+        .rounded(u(15.))
+        .flex()
+        .items_center()
+        .map(crate::theme::outline)
+        .when(faded, |d| d.opacity(0.45))
+        .child(side(0, "icons/minus.svg", n.saturating_sub(1)))
+        .child(div().w(u(28.)).flex().justify_center().text_size(u(13.)).font_weight(FontWeight::SEMIBOLD).child(n.to_string()))
+        .child(side(1, "icons/plus.svg", n + 1))
+}
+
 /// Saves a download setting and applies it to the queue straight away.
 fn set_downloads(store: &Entity<Store>, cx: &mut gpui::App, f: impl FnOnce(&mut crate::store::Prefs)) {
     store.update(cx, |s, cx| s.edit_prefs(cx, f));
     let prefs = store.read(cx).prefs();
     crate::downloads::apply(&prefs.download_dir, prefs.download_format);
+    crate::downloads::set_limits(prefs.download_sources, prefs.download_pages);
+    crate::downloads::get(cx).update(cx, |d, cx| d.next(cx));
 }
 
 /// A checkbox row. A nested one is a compact line with its note beside the title. A locked one shows its state greyed out and can't be changed.

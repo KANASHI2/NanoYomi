@@ -108,8 +108,10 @@ pub fn content_width(window: &Window) -> f32 {
 
 struct Assets;
 
-const ICONS: [(&str, &[u8]); 31] = [
+const ICONS: [(&str, &[u8]); 33] = [
     ("icons/archive.svg", include_bytes!("../assets/icons/archive.svg")),
+    ("icons/minus.svg", include_bytes!("../assets/icons/minus.svg")),
+    ("icons/plus.svg", include_bytes!("../assets/icons/plus.svg")),
     ("icons/upload.svg", include_bytes!("../assets/icons/upload.svg")),
     ("icons/eye.svg", include_bytes!("../assets/icons/eye.svg")),
     ("icons/eye-off.svg", include_bytes!("../assets/icons/eye-off.svg")),
@@ -341,6 +343,9 @@ pub async fn call(host: &Arc<Host>, cx: &mut AsyncApp, op: &str, params: Value) 
 /// Shown when a site wants a sign-in or its own check. Browse and the series page offer to open the site.
 pub const NEEDS_SITE: &str = "The site wants you signed in or checked first. Open it, finish there, then try again.";
 
+/// Shown when the site check was closed before it passed.
+pub const CHECK_CLOSED: &str = "Verification was cancelled";
+
 /// Host errors arrive as Java exceptions with a stack trace. Keep the message.
 fn readable(e: &str) -> String {
     let line = e.lines().next().unwrap_or("").trim();
@@ -477,7 +482,7 @@ async fn call_raw_inner(host: &Arc<Host>, cx: &mut AsyncApp, op: &str, params: V
                     other => other.map_err(|e| e.to_string()),
                 }
             } else {
-                Err("Verification was cancelled".into())
+                Err(CHECK_CLOSED.into())
             }
         }
         other => other.map_err(|e| e.to_string()),
@@ -602,6 +607,7 @@ impl Root {
         sync::run(store.clone(), cx);
         set_zoom(store.read(cx).zoom());
         downloads::apply(&store.read(cx).prefs().download_dir, store.read(cx).prefs().download_format);
+        downloads::set_limits(store.read(cx).prefs().download_sources, store.read(cx).prefs().download_pages);
         page_cache::set_cap_mb(store.read(cx).page_cache_mb());
         solver::set_url(store.read(cx).solver_url());
         set_sidebar_width(if store.read(cx).prefs().sidebar_collapsed { sidebar::NARROW } else { sidebar::WIDE });

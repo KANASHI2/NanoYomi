@@ -220,6 +220,8 @@ fn settings(d: &Data) -> Settings {
             ("theme", text(&p.theme)),
             ("floating", flag(p.floating)),
             ("download_format", text(format_name(p.download_format))),
+            ("download_sources", opt(p.download_sources)),
+            ("download_pages", opt(p.download_pages)),
             ("download_badge", flag(p.download_badge)),
             ("hide_cover_dim", flag(p.hide_cover_dim)),
             ("hide_cover_labels", flag(p.hide_cover_labels)),
@@ -316,6 +318,8 @@ fn apply_settings(d: &mut Data, scalars: HashMap<String, Sql>, items: Vec<(Strin
     p.start_on = txt("start_on", &p.start_on);
     p.theme = txt("theme", &p.theme);
     p.floating = on("floating", p.floating);
+    p.download_sources = opt("download_sources", p.download_sources);
+    p.download_pages = opt("download_pages", p.download_pages);
     p.download_badge = on("download_badge", p.download_badge);
     p.hide_cover_dim = on("hide_cover_dim", p.hide_cover_dim);
     p.hide_cover_labels = on("hide_cover_labels", p.hide_cover_labels);
@@ -950,6 +954,8 @@ mod tests {
                 theme: "lilac".into(),
                 floating: true,
                 download_format: Format::Cbz,
+                download_sources: Some(3),
+                download_pages: Some(10),
                 download_badge: true,
                 hide_cover_dim: true,
                 hide_cover_labels: true,
@@ -1090,6 +1096,7 @@ mod tests {
         expected.prefs.start_on.clear();
         expected.prefs.theme.clear();
         expected.prefs.floating = false;
+        (expected.prefs.download_sources, expected.prefs.download_pages) = (None, None);
         expected.prefs.download_badge = false;
         (expected.prefs.hide_cover_dim, expected.prefs.hide_cover_labels, expected.prefs.hide_cover_count) = (false, false, false);
         expected.prefs.last_chapter_check = 0;

@@ -580,6 +580,11 @@ pub struct Prefs {
     pub download_dir: String,
     #[serde(default)]
     pub download_format: crate::downloads::Format,
+    /// Sources, and pages from each, downloaded at once
+    #[serde(default)]
+    pub download_sources: Option<u32>,
+    #[serde(default)]
+    pub download_pages: Option<u32>,
     /// Show downloaded chapter counts on Library covers.
     #[serde(default)]
     pub download_badge: bool,
