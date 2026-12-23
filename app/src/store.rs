@@ -187,6 +187,11 @@ impl Series {
         self.manga["url"].as_str().unwrap_or_default()
     }
 
+    /// Its new address, if the site changed it.
+    pub fn site_url(&self) -> Option<&str> {
+        self.manga["siteUrl"].as_str()
+    }
+
     pub fn title(&self) -> &str {
         self.manga["title"].as_str().unwrap_or("Untitled")
     }
@@ -419,6 +424,146 @@ impl Series {
     fn last_active(&self) -> i64 {
         self.progress.as_ref().map_or(self.added_at, |p| p.at.max(self.added_at))
     }
+}
+
+/// Finds a series by its saved or its new address.
+fn find_series(series: &[Series], source: &str, url: &str) -> Option<usize> {
+    let exact = series.iter().position(|s| s.source == source && s.url() == url);
+    if exact.is_some_and(|ix| series[ix].in_library || series[ix].progress.is_some()) {
+        return exact;
+    }
+    series.iter().position(|s| s.source == source && s.site_url() == Some(url)).or(exact)
+}
+
+fn chapter_url(c: &Value) -> &str {
+    c["url"].as_str().unwrap_or_default()
+}
+
+/// The part of an address a rename leaves alone.
+fn tail(url: &str) -> &str {
+    url.trim_end_matches('/').rsplit('/').next().unwrap_or_default()
+}
+
+fn release(c: &Value) -> Option<(i64, &str)> {
+    crate::migrate::chapter_number(c).map(|n| ((n * 1000.).round() as i64, scanlator(c)))
+}
+
+/// Compares chapters by number, group and date.
+fn same_chapters(old: &[Value], new: &[Value]) -> bool {
+    const MONTH: i64 = 31 * 24 * 3600 * 1000;
+    let mut dates: HashMap<(i64, &str), Vec<i64>> = HashMap::new();
+    for c in new {
+        if let Some(r) = release(c) {
+            dates.entry(r).or_default().push(c["dateUpload"].as_i64().unwrap_or(0));
+        }
+    }
+    let known: Vec<_> = old.iter().filter_map(|c| Some((release(c)?, c["dateUpload"].as_i64().unwrap_or(0)))).collect();
+    let near = |a: i64, b: i64| a <= 0 || b <= 0 || (a - b).abs() <= MONTH;
+    let found = known.iter().filter(|(r, at)| dates.get(r).is_some_and(|d| d.iter().any(|&d| near(d, *at)))).count();
+    known.len() >= 3 && found * 10 >= known.len() * 9
+}
+
+/// Pairs old chapter addresses with their new ones.
+fn moved_chapters(s: &Series, new: &[Value]) -> HashMap<String, String> {
+    let listed: std::collections::HashSet<&str> = new.iter().map(chapter_url).collect();
+    let (mut tails, mut releases): (HashMap<&str, Vec<&str>>, HashMap<_, &str>) = Default::default();
+    for c in new {
+        tails.entry(tail(chapter_url(c))).or_default().push(chapter_url(c));
+        if let Some(r) = release(c) {
+            releases.entry(r).or_insert(chapter_url(c));
+        }
+    }
+    let saved: HashMap<&str, &Value> = s.chapters.iter().map(|c| (chapter_url(c), c)).collect();
+    let used = s.marks.keys().chain(&s.bookmarks).chain(s.chapter_progress.keys()).chain(s.progress.as_ref().map(|p| &p.chapter_url));
+    let gone = saved.keys().copied().chain(used.map(String::as_str)).filter(|u| !u.is_empty() && !listed.contains(u));
+    gone.filter_map(|u| {
+        let by_tail = tails.get(tail(u)).filter(|l| l.len() == 1).map(|l| l[0]);
+        let to = by_tail.or_else(|| releases.get(&release(saved.get(u)?)?).copied())?;
+        Some((u.to_string(), to.to_string()))
+    })
+    .collect()
+}
+
+fn move_chapters(s: &mut Series, new: &[Value]) {
+    let moved = moved_chapters(s, new);
+    for (from, to) in &moved {
+        if let Some(read) = s.marks.remove(from) {
+            s.marks.entry(to.clone()).and_modify(|r| *r |= read).or_insert(read);
+        }
+        if s.bookmarks.remove(from) {
+            s.bookmarks.insert(to.clone());
+        }
+        if let Some(p) = s.chapter_progress.remove(from) {
+            s.chapter_progress.entry(to.clone()).or_insert(p);
+        }
+    }
+    if let Some(p) = &mut s.progress
+        && let Some(to) = moved.get(&p.chapter_url)
+    {
+        p.chapter_url = to.clone();
+    }
+    if s.chapters.iter().any(|c| moved.contains_key(chapter_url(c))) {
+        for c in Arc::make_mut(&mut s.chapters) {
+            if let Some(to) = moved.get(chapter_url(c)) {
+                c["url"] = to.clone().into();
+            }
+        }
+    }
+}
+
+/// Merges a second record of the same series.
+fn join(s: &mut Series, other: &Series, new: &[Value]) {
+    let mut other = other.clone();
+    move_chapters(&mut other, new);
+    for (url, read) in other.marks {
+        s.marks.entry(url).and_modify(|r| *r |= read).or_insert(read);
+    }
+    s.bookmarks.extend(other.bookmarks);
+    for (url, p) in other.chapter_progress {
+        s.chapter_progress.entry(url).or_insert(p);
+    }
+    if let Some(p) = other.progress.filter(|p| s.progress.as_ref().is_none_or(|mine| p.at > mine.at)) {
+        s.set_progress(p);
+    }
+    for t in other.tracks {
+        if !s.tracks.iter().any(|mine| mine.tracker == t.tracker) {
+            s.tracks.push(t);
+        }
+    }
+    for c in other.categories {
+        if !s.categories.contains(&c) {
+            s.categories.push(c);
+        }
+    }
+    if other.in_library && !s.in_library {
+        (s.in_library, s.added_at) = (true, other.added_at);
+    }
+}
+
+fn follow_rename(series: &mut [Series], source: &str, url: &str, site: Option<&str>, chapters: &[Value]) -> bool {
+    let Some(ix) = series.iter().position(|s| s.source == source && s.url() == url) else { return false };
+    let Some(site) = site.filter(|site| *site != url && same_chapters(&series[ix].chapters, chapters)) else {
+        if let Some(m) = series[ix].manga.as_object_mut() {
+            m.remove("siteUrl");
+        }
+        return false;
+    };
+    move_chapters(&mut series[ix], chapters);
+    series[ix].manga["siteUrl"] = site.into();
+    let other = series.iter().position(|s| s.source == source && s.url() == site && (s.in_library || s.progress.is_some()));
+    if let Some(other) = other.filter(|&o| same_chapters(&series[o].chapters, chapters)) {
+        let gone = &mut series[other];
+        let copy = gone.clone();
+        // A synced one stays until the removal syncs
+        gone.in_library = false;
+        gone.clear_progress();
+        if gone.sync.is_none() && gone.sync1.is_none() {
+            gone.marks.clear();
+            gone.bookmarks.clear();
+        }
+        join(&mut series[ix], &copy, chapters);
+    }
+    true
 }
 
 /// Whether the extension saved its own data here.
@@ -963,10 +1108,15 @@ impl Store {
     }
 
     pub fn get(&self, source: &str, url: &str) -> Option<&Series> {
-        self.data
-            .series
-            .iter()
-            .find(|s| s.source == source && s.url() == url)
+        find_series(&self.data.series, source, url).map(|ix| &self.data.series[ix])
+    }
+
+    /// False when it isn't the same series.
+    pub fn follow_rename(&mut self, source: &str, url: &str, site: Option<&str>, chapters: &[Value], cx: &mut Context<Self>) -> bool {
+        if site.is_none() && self.get(source, url).is_none_or(|s| s.site_url().is_none()) {
+            return false;
+        }
+        self.edit_series(cx, |series| follow_rename(series, source, url, site, chapters))
     }
 
     /// Whether series from this source stay out of `area`.
@@ -1016,7 +1166,7 @@ impl Store {
         f: impl FnOnce(&mut Series) -> T,
     ) -> T {
         let url = manga["url"].as_str().unwrap_or_default();
-        let ix = match self.data.series.iter().position(|s| s.source == source && s.url() == url) {
+        let ix = match find_series(&self.data.series, source, url) {
             Some(ix) => ix,
             None => {
                 self.data.series.push(Series::new(source.into(), source_name.into(), manga.clone()));
@@ -1084,7 +1234,7 @@ impl Store {
     pub fn remove_from_library(&mut self, source: &str, url: &str, cx: &mut Context<Self>) {
         let now = now_ms();
         let removed = self.edit_series(cx, |series| {
-            let s = series.iter_mut().find(|s| s.source == source && s.url() == url && s.in_library)?;
+            let s = find_series(series, source, url).map(|ix| &mut series[ix]).filter(|s| s.in_library)?;
             let old = s.clone();
             s.in_library = false;
             s.added_at = now;
@@ -1751,6 +1901,84 @@ pub fn ago(ms: i64, now: i64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Like Comix, with the title in every address.
+    fn listed(title: &str, count: i64) -> Vec<Value> {
+        (1..=count)
+            .rev()
+            .flat_map(|n| [n * 10 + 1, n * 10].map(|id| json!({ "url": format!("title/x1-{title}/{id}-chapter-{n}"), "chapterNumber": n as f64, "scanlator": "Asura", "dateUpload": n * 1_000_000 })))
+            .collect()
+    }
+
+    fn renamed_pair() -> Vec<Series> {
+        let make = |title: &str| {
+            let mut s = Series::new("1".into(), "Comix".into(), json!({ "url": format!("/x1-{title}"), "title": title }));
+            s.chapters = Arc::new(listed(title, 5));
+            s
+        };
+        let (mut old, mut new) = (make("old"), make("new"));
+        old.in_library = true;
+        old.mark(&["title/x1-old/20-chapter-2".into()], true);
+        old.bookmarks.insert("title/x1-old/31-chapter-3".into());
+        old.set_progress(Progress { chapter_url: "title/x1-old/40-chapter-4".into(), chapter_name: "".into(), page: 2, pages: 9, at: 10 });
+        new.mark(&["title/x1-new/50-chapter-5".into()], true);
+        new.set_progress(Progress { chapter_url: "title/x1-new/50-chapter-5".into(), chapter_name: "".into(), page: 8, pages: 9, at: 20 });
+        vec![old, new]
+    }
+
+    #[test]
+    fn a_renamed_series_stays_one_entry() {
+        let mut series = renamed_pair();
+        assert!(follow_rename(&mut series, "1", "/x1-old", Some("/x1-new"), &listed("new", 6)));
+        series.retain(Series::kept);
+        assert_eq!(series.len(), 1, "the split entry is joined");
+        let s = &series[0];
+        assert_eq!((s.url(), s.site_url(), s.in_library), ("/x1-old", Some("/x1-new"), true));
+        assert_eq!(s.marks.keys().collect::<Vec<_>>(), ["title/x1-new/20-chapter-2", "title/x1-new/50-chapter-5"]);
+        assert!(s.bookmarks.contains("title/x1-new/31-chapter-3"));
+        assert_eq!(s.progress.as_ref().map(|p| p.chapter_url.as_str()), Some("title/x1-new/50-chapter-5"));
+        assert_eq!(s.chapter_progress["title/x1-new/40-chapter-4"].page, 2);
+        assert!(s.chapters.iter().all(|c| chapter_url(c).starts_with("title/x1-new/")), "known chapters aren't new again");
+        assert_eq!(find_series(&series, "1", "/x1-new"), Some(0));
+        assert_eq!(find_series(&series, "2", "/x1-new"), None);
+
+        assert!(!follow_rename(&mut series, "1", "/x1-old", None, &listed("old", 6)));
+        assert_eq!(find_series(&series, "1", "/x1-new"), None);
+    }
+
+    #[test]
+    fn marks_left_on_old_addresses_are_found_again() {
+        let mut series = renamed_pair();
+        series[0].chapters = Arc::new(listed("new", 5));
+        assert!(follow_rename(&mut series, "1", "/x1-old", Some("/x1-new"), &listed("new", 5)));
+        assert_eq!(series[0].marks.get("title/x1-new/20-chapter-2"), Some(&true));
+    }
+
+    #[test]
+    fn a_different_series_is_never_joined() {
+        let other = |group: &str, later: i64| -> Vec<Value> {
+            listed("new", 6).into_iter().map(|mut c| {
+                c["scanlator"] = group.into();
+                c["dateUpload"] = json!(c["dateUpload"].as_i64().unwrap() + later);
+                c
+            }).collect()
+        };
+        for chapters in [other("Flame", 0), other("Asura", 90 * 24 * 3600 * 1000), listed("new", 3), vec![]] {
+            let mut series = renamed_pair();
+            assert!(!follow_rename(&mut series, "1", "/x1-old", Some("/x1-new"), &chapters));
+            assert_eq!(json!(series), json!(renamed_pair()));
+        }
+    }
+
+    #[test]
+    fn a_synced_split_entry_leaves_the_server_too() {
+        let mut series = renamed_pair();
+        series[1].in_library = true;
+        series[1].sync = Some(Default::default());
+        assert!(follow_rename(&mut series, "1", "/x1-old", Some("/x1-new"), &listed("new", 5)));
+        assert!(!series[1].in_library && series[1].progress.is_none());
+        assert_eq!(find_series(&series, "1", "/x1-new"), Some(0));
+    }
 
     #[test]
     fn a_search_results_id_replaces_a_wrong_one() {

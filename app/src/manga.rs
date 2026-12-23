@@ -146,10 +146,14 @@ impl MangaView {
         Self::build(source, cache, store, manga, Some(chapters), cx)
     }
 
-    fn build(source: Source, cache: Entity<ImageCache>, store: Entity<Store>, manga: Value, local: Option<Vec<Value>>, cx: &mut Context<Self>) -> Self {
+    fn build(source: Source, cache: Entity<ImageCache>, store: Entity<Store>, mut manga: Value, local: Option<Vec<Value>>, cx: &mut Context<Self>) -> Self {
         let is_local = local.is_some();
         // Saved series show their stored chapters straight away until the update below lands.
         let saved = store.read(cx).get(&source.id, manga["url"].as_str().unwrap_or_default()).cloned();
+        // It may be saved under an older address
+        if let Some(s) = &saved {
+            manga["url"] = s.url().into();
+        }
         let search = cx.new(|cx| TextInput::new("Search chapters…", cx));
         let downloads = crate::downloads::get(cx);
         let (dl_completed_gen, had_active_downloads) = {
@@ -276,6 +280,10 @@ impl MangaView {
                         this.manga = v["manga"].clone();
                         this.desc_blocks = this.manga["description"].as_str().filter(|t| !t.trim().is_empty()).map(crate::rich::parse).unwrap_or_default();
                         this.chapters = Arc::new(v["chapters"].as_array().cloned().unwrap_or_default());
+                        let (source, url, site, chapters) = (this.source.id.clone(), this.url().to_string(), v["siteUrl"].as_str(), this.chapters.clone());
+                        if this.store.update(cx, |s, cx| s.follow_rename(&source, &url, site, &chapters, cx)) {
+                            this.manga["siteUrl"] = v["siteUrl"].clone();
+                        }
                         this.groups = scanlator_counts(&this.chapters);
                         this.changed(cx);
                         this.status = "".into();
