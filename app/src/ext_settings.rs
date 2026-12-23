@@ -25,6 +25,8 @@ pub struct ExtSettings {
     status: SharedString,
     scroll: gpui::ScrollHandle,
     texts: HashMap<String, Entity<TextInput>>,
+    /// The setting saved last, and whether it worked
+    saved: Option<(String, bool)>,
     _subs: Vec<Subscription>,
 }
 
@@ -32,7 +34,7 @@ impl EventEmitter<Close> for ExtSettings {}
 
 impl ExtSettings {
     pub fn new(sources: Vec<Source>, shown: Vec<String>, pkg: String, store: Entity<Store>, cx: &mut Context<Self>) -> Self {
-        let mut this = ExtSettings { scroll: Default::default(), sources, picked: 0, store, pkg, shown, prefs: vec![], status: "Loading…".into(), texts: HashMap::new(), _subs: vec![] };
+        let mut this = ExtSettings { scroll: Default::default(), sources, picked: 0, store, pkg, shown, prefs: vec![], status: "Loading…".into(), texts: HashMap::new(), saved: None, _subs: vec![] };
         this.load(cx);
         this
     }
@@ -64,6 +66,7 @@ impl ExtSettings {
     fn set_prefs(&mut self, list: Vec<Value>, cx: &mut Context<Self>) {
         self.texts.clear();
         self._subs.clear();
+        self.saved = None;
         for p in list.iter().filter(|p| p["type"] == "text") {
             let key = p["key"].as_str().unwrap_or_default().to_string();
             let value = p["value"].as_str().unwrap_or_default().to_string();
@@ -73,6 +76,7 @@ impl ExtSettings {
                 i.icon = false;
                 i
             });
+            self._subs.push(cx.observe(&input, |_, _, cx| cx.notify()));
             let k = key.clone();
             self._subs.push(cx.subscribe(&input, move |this, input, _: &InputEvent, cx| {
                 let text = input.read(cx).text.clone();
@@ -90,10 +94,15 @@ impl ExtSettings {
         if let Some(p) = self.prefs.iter_mut().find(|p| p["key"] == key.as_str()) {
             p["value"] = value.clone();
         }
+        self.saved = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = source.call(cx, "setSetting", json!({ "key": key, "value": value })).await;
             let _ = this.update(cx, |this, cx| {
+                if this.source().id != source.id {
+                    return; // switched language meanwhile
+                }
+                this.saved = Some((key, !matches!(result, Ok(Value::Bool(false)) | Err(_))));
                 if let Ok(reply) = &result {
                     apply_enabled(&mut this.prefs, reply);
                 }
@@ -177,6 +186,15 @@ impl ExtSettings {
             },
             _ => div().into_any_element(),
         };
+        // The field's own hint is gone once it has text
+        let note = self.texts.get(&key).filter(|_| enabled && kind == "text").and_then(|input| {
+            let saved = self.saved.as_ref().filter(|(k, _)| *k == key).map(|(_, ok)| *ok);
+            save_note(&input.read(cx).text, p["value"].as_str().unwrap_or_default(), saved)
+        });
+        let note = note.map(|text| {
+            let color = if text == NOT_SAVED { crate::theme::BAD } else { MUTED };
+            div().flex_none().flex().items_center().gap(u(5.)).text_size(u(12.)).text_color(rgb(color)).when(text == SAVED, |d| d.child(crate::check(12., crate::ACCENT_TEXT))).child(text)
+        });
         div()
             .py(u(14.))
             .flex()
@@ -185,7 +203,7 @@ impl ExtSettings {
             .border_b_1()
             .border_color(rgb(RULE))
             .when(!enabled, |d| d.opacity(0.5))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(div().flex().items_center().gap_3().child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(title)).children(note))
             .when(!summary.is_empty(), |d| d.child(div().text_size(u(13.)).text_color(rgb(MUTED)).child(summary)))
             .when_some(p["message"].as_str().filter(|_| kind == "text"), |d, m| d.child(div().text_size(u(12.)).text_color(rgb(FAINT)).child(m.to_string())))
             .when(!enabled, |d| d.child(div().text_size(u(12.)).text_color(rgb(FAINT)).child("Not available yet. Another option may need to be on first, or browse the source once so the extension can load it.")))
@@ -278,6 +296,17 @@ impl Render for ExtSettings {
     }
 }
 
+const SAVED: &str = "Saved";
+const NOT_SAVED: &str = "Not saved";
+
+/// What to say about a text field's value.
+fn save_note(typed: &str, value: &str, saved: Option<bool>) -> Option<&'static str> {
+    if typed != value {
+        return Some("Press Enter to save");
+    }
+    saved.map(|ok| if ok { SAVED } else { NOT_SAVED })
+}
+
 /// A saved option can switch others on or off, so take their new state from the host's reply.
 fn apply_enabled(prefs: &mut [Value], reply: &Value) {
     let Some(flags) = reply["enabled"].as_object() else { return };
@@ -291,6 +320,16 @@ fn apply_enabled(prefs: &mut [Value], reply: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_field_says_whether_it_saved() {
+        assert_eq!(save_note("a", "a", None), None);
+        assert_eq!(save_note("ab", "a", None), Some("Press Enter to save"));
+        assert_eq!(save_note("ab", "ab", Some(true)), Some("Saved"));
+        assert_eq!(save_note("ab", "ab", Some(false)), Some("Not saved"));
+        // Editing again hides the last result
+        assert_eq!(save_note("abc", "ab", Some(true)), Some("Press Enter to save"));
+    }
 
     #[test]
     fn a_saved_option_updates_the_enabled_state_of_the_others() {
