@@ -39,6 +39,7 @@ pub struct Saved {
     /// Indexes into `rows` that aren't hidden as NSFW.
     shown: Vec<usize>,
     scanned: bool,
+    disk_seen: u64,
     cols: usize,
     card_w: f32,
     _subs: Vec<Subscription>,
@@ -56,14 +57,20 @@ impl EventEmitter<OpenSaved> for Saved {}
 impl Saved {
     pub fn new(store: Entity<Store>, registry: Entity<Registry>, cache: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
         let downloads = crate::downloads::get(cx);
-        let subs = vec![cx.observe(&downloads, |this, _, cx| this.rescan(cx)), cx.observe(&store, |_, _, cx| cx.notify())];
-        let mut this = Saved { grid: UniformListScrollHandle::new(), place: Default::default(), flow: Default::default(), store, registry, cache, covers: Covers::default(), rows: vec![], shown: vec![], scanned: false, cols: 1, card_w: CARD_W, _subs: subs };
+        let subs = vec![cx.observe(&downloads, |this, _, cx| {
+            // Page progress notifies too, and changes nothing here
+            if this.disk_seen != crate::downloads::disk_gen() {
+                this.rescan(cx);
+            }
+        }), cx.observe(&store, |_, _, cx| cx.notify())];
+        let mut this = Saved { grid: UniformListScrollHandle::new(), place: Default::default(), flow: Default::default(), store, registry, cache, covers: Covers::default(), rows: vec![], shown: vec![], scanned: false, disk_seen: 0, cols: 1, card_w: CARD_W, _subs: subs };
         this.rescan(cx);
         this
     }
 
     /// Looks at the disk again, off the main thread.
     pub fn rescan(&mut self, cx: &mut Context<Self>) {
+        self.disk_seen = crate::downloads::disk_gen();
         cx.spawn(async move |this, cx| {
             let found = cx.background_executor().spawn(async { crate::downloads::scan().into_iter().map(|f| (local_key(&f.dir), f)).collect::<Vec<_>>() }).await;
             let _ = this.update(cx, |this, cx| {
