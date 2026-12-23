@@ -18,8 +18,8 @@ static DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
 static CBZ: AtomicBool = AtomicBool::new(false);
 static DISK_GEN: AtomicU64 = AtomicU64::new(0);
 /// Mihon's defaults
-const DEFAULT_SOURCES: u32 = 5;
-const DEFAULT_PAGES: u32 = 5;
+pub const DEFAULT_SOURCES: u32 = 5;
+pub const DEFAULT_PAGES: u32 = 5;
 static SOURCES: AtomicU32 = AtomicU32::new(DEFAULT_SOURCES);
 static PAGES: AtomicU32 = AtomicU32::new(DEFAULT_PAGES);
 const TMP: &str = "_tmp";
@@ -49,6 +49,19 @@ pub fn apply(folder: &str, format: Format) {
     *DIR.write().unwrap() = if folder.is_empty() { default_dir() } else { Some(crate::portable::resolve(folder)) };
     CBZ.store(format == Format::Cbz, Ordering::Relaxed);
     DISK_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 0 sources means no limit.
+pub fn set_limits(sources: Option<u32>, pages: Option<u32>) {
+    SOURCES.store(sources_limit(sources), Ordering::Relaxed);
+    PAGES.store(pages.unwrap_or(DEFAULT_PAGES).max(1), Ordering::Relaxed);
+}
+
+fn sources_limit(chosen: Option<u32>) -> u32 {
+    match chosen.unwrap_or(DEFAULT_SOURCES) {
+        0 => u32::MAX,
+        n => n,
+    }
 }
 
 /// Goes up when the chapters on disk may have changed.
@@ -396,7 +409,7 @@ impl Downloads {
         })
     }
 
-    fn next(&mut self, cx: &mut Context<Self>) {
+    pub fn next(&mut self, cx: &mut Context<Self>) {
         while let Some((i, running)) = self.ready() {
             self.start(i, running, cx);
         }
@@ -674,6 +687,9 @@ mod tests {
         assert!(!can_start(&[run("a", false), run("a", true)], "a", 5));
         assert!(can_start(&[run("a", true)], "b", 2));
         assert!(!can_start(&[run("a", false)], "b", 1));
+        let many: Vec<Running> = (0..50).map(|i| run(&i.to_string(), true)).collect();
+        assert!(can_start(&many, "a", sources_limit(Some(0)) as usize));
+        assert!(!can_start(&many, "a", sources_limit(None) as usize));
         // Two chapters of one source count as one
         assert!(can_start(&[run("a", false), run("a", true)], "b", 2));
     }
