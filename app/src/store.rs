@@ -716,6 +716,9 @@ struct Data {
     /// Deletions still to send, by uid.
     #[serde(default)]
     deleted_category_uids: Vec<i64>,
+    /// Categories whose new name the server lacks.
+    #[serde(default)]
+    renamed_categories: Vec<i64>,
     /// Tracker sign-ins, by Mihon's tracker id.
     #[serde(default)]
     trackers: std::collections::BTreeMap<i64, crate::track::Login>,
@@ -1266,6 +1269,36 @@ impl Store {
         cx.notify();
     }
 
+    pub fn category_name_taken(&self, id: i64, name: &str) -> bool {
+        self.data.categories.iter().any(|c| c.id != id && c.name.eq_ignore_ascii_case(name.trim()))
+    }
+
+    pub fn rename_category(&mut self, id: i64, name: &str, cx: &mut Context<Self>) {
+        if self.set_category_name(id, name) {
+            self.save_soon(cx);
+            cx.notify();
+        }
+    }
+
+    fn set_category_name(&mut self, id: i64, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() || self.category_name_taken(id, name) {
+            return false;
+        }
+        let Some(c) = self.data.categories.iter_mut().find(|c| c.id == id && c.name != name) else { return false };
+        let old = std::mem::replace(&mut c.name, name.into()).to_lowercase();
+        self.data.deleted_categories.retain(|n| *n != name.to_lowercase());
+        // Without a uid the old name would come back
+        if c.uid == 0 && old != name.to_lowercase() {
+            self.data.deleted_categories.push(old);
+        }
+        if !self.data.renamed_categories.contains(&id) {
+            self.data.renamed_categories.push(id);
+        }
+        self.data.categories_changed = true;
+        true
+    }
+
     pub fn remove_category(&mut self, id: i64, cx: &mut Context<Self>) {
         self.drop_category(id);
         self.save_soon(cx);
@@ -1303,6 +1336,7 @@ impl Store {
         }
         // A new category can reuse the number, so forget it here too
         self.data.prefs.nsfw_categories.retain(|i| *i != id);
+        self.data.renamed_categories.retain(|i| *i != id);
         if self.data.prefs.start_on == id.to_string() {
             self.data.prefs.start_on.clear();
         }
@@ -1320,6 +1354,8 @@ impl Store {
     pub(crate) fn categories_sent(&mut self, sent: &[Category], deleted: &[i64]) {
         self.data.deleted_category_uids.retain(|u| !deleted.contains(u));
         let now = &self.data.categories;
+        let named = |list: &[Category], id: i64| list.iter().find(|c| c.id == id).map(|c| c.name.clone());
+        self.data.renamed_categories.retain(|id| named(now, *id) != named(sent, *id));
         // Later changes stay marked.
         if now.len() == sent.len() && now.iter().all(|c| sent.iter().any(|s| s.id == c.id && s.order == c.order && s.name == c.name)) {
             self.data.categories_changed = false;
@@ -1370,6 +1406,10 @@ impl Store {
         for (mut c, slot) in server.into_iter().zip(found) {
             if let Some(i) = slot {
                 c.id = local[i].id;
+                // A new name not sent yet beats the server's
+                if self.data.renamed_categories.contains(&c.id) {
+                    c.name = local[i].name.clone();
+                }
                 local[i] = c;
             } else {
                 c.id = next_id;
@@ -1971,6 +2011,51 @@ mod tests {
         let names: Vec<_> = store.data.categories.iter().map(|c| (c.id, c.name.as_str(), c.uid)).collect();
         assert_eq!(names, [(1, "Now reading", 11), (2, "Done", 22)]);
         assert!(!store.categories_changed());
+    }
+
+    #[test]
+    fn a_rename_here_goes_up_and_the_old_name_does_not_come_back() {
+        let mut store = two_categories();
+        assert!(store.set_category_name(1, " Now reading "));
+        assert!(store.categories_changed());
+        // The server's older copy arrives first, with a newer version
+        store.take_categories(vec![cat(0, "Reading", 1, 11, 4), cat(0, "Done", 2, 22, 1)], None);
+        let sent = store.categories();
+        assert_eq!((sent.len(), sent[0].id, sent[0].name.as_str(), sent[0].version), (2, 1, "Now reading", 4));
+        assert!(store.categories_changed());
+        // Renamed again while that was on its way
+        assert!(store.set_category_name(1, "Current"));
+        store.categories_sent(&sent, &[]);
+        store.take_categories(vec![cat(0, "Now reading", 1, 11, 5), cat(0, "Done", 2, 22, 1)], Some(&sent));
+        assert_eq!(store.categories()[0].name, "Current");
+        assert!(store.categories_changed(), "the second name still has to go");
+        // Once sent, the phone can rename it
+        let sent = store.categories();
+        store.categories_sent(&sent, &[]);
+        assert!(!store.categories_changed());
+        store.take_categories(vec![cat(0, "Phone's", 1, 11, 7), cat(0, "Done", 2, 22, 1)], Some(&sent));
+        assert_eq!(store.categories()[0].name, "Phone's");
+    }
+
+    #[test]
+    fn a_rename_needs_a_new_name_nobody_else_has() {
+        let mut store = two_categories();
+        for name in ["", "  ", "Reading", "done"] {
+            assert!(!store.set_category_name(1, name), "{name:?}");
+        }
+        assert!(!store.categories_changed());
+        assert!(store.set_category_name(1, "reading"), "only the capitals");
+    }
+
+    #[test]
+    fn renaming_a_category_without_a_uid_leaves_one() {
+        let mut store = two_categories();
+        store.data.categories[0].uid = 0;
+        assert!(store.set_category_name(1, "Now"));
+        store.take_categories(vec![cat(0, "Reading", 1, 0, 1), cat(0, "Done", 2, 22, 1)], None);
+        let mut names: Vec<_> = store.categories().into_iter().map(|c| c.name).collect();
+        names.sort();
+        assert_eq!(names, ["Done", "Now"]);
     }
 
     #[test]
