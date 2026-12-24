@@ -30,6 +30,14 @@ use crate::theme::{BUSY, OK};
 
 struct DraggedCategory(i64);
 
+struct Renaming {
+    id: i64,
+    input: Entity<TextInput>,
+    /// What had the keyboard before
+    before: Option<gpui::FocusHandle>,
+    _subs: [gpui::Subscription; 2],
+}
+
 struct CategoryDragPreview(SharedString, Rc<Cell<f32>>);
 
 impl Render for CategoryDragPreview {
@@ -94,6 +102,7 @@ pub struct Settings {
     sync_key: Entity<TextInput>,
     solver: Entity<TextInput>,
     new_category: Entity<TextInput>,
+    renaming: Option<Renaming>,
     /// The tracker waiting on the browser, and what the last sign-in said.
     signing_in: Option<i64>,
     track_note: String,
@@ -159,7 +168,7 @@ impl Settings {
         }
         let font_search = plain("Search Google Fonts", "", cx);
         cx.observe(&font_search, |this, _, cx| this.filter_fonts(cx)).detach();
-        Settings { scroll: Default::default(), font_scroll: Default::default(), store, page: 0, covers_cleared: false, pages_cleared: false, sync_host, sync_key, solver, new_category, signing_in: None, track_note: String::new(), login_open: None, login_user, login_pass, backup_note: String::new(), font_open: None, font_files: vec![], font_matches: vec![], font_search, downloading: vec![], font_failed: None, cat_drag: None, cat_moves: 0, cat_w: Default::default(), }
+        Settings { scroll: Default::default(), font_scroll: Default::default(), store, page: 0, covers_cleared: false, pages_cleared: false, sync_host, sync_key, solver, new_category, renaming: None, signing_in: None, track_note: String::new(), login_open: None, login_user, login_pass, backup_note: String::new(), font_open: None, font_files: vec![], font_matches: vec![], font_search, downloading: vec![], font_failed: None, cat_drag: None, cat_moves: 0, cat_w: Default::default(), }
     }
 
     fn add_category(&mut self, cx: &mut Context<Self>) {
@@ -169,7 +178,73 @@ impl Settings {
         crate::sync::run(self.store.clone(), cx);
     }
 
+    fn start_rename(&mut self, id: i64, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.renaming.take().map_or_else(|| window.focused(cx), |r| r.before);
+        let input = cx.new(|cx| {
+            let mut t = TextInput::new("Category name", cx);
+            t.text = name.to_string();
+            t.icon = false;
+            t
+        });
+        input.update(cx, |i, cx| i.focus(window, cx));
+        let _subs = [
+            cx.subscribe_in(&input, window, |this, _, _: &InputEvent, window, cx| this.save_rename(window, cx)),
+            cx.observe(&input, |_, _, cx| cx.notify()),
+        ];
+        self.renaming = Some(Renaming { id, input, before, _subs });
+        cx.notify();
+    }
+
+    fn save_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = &self.renaming else { return };
+        let (id, name) = (r.id, r.input.read(cx).text.clone());
+        if name.trim().is_empty() || self.store.read(cx).category_name_taken(id, &name) {
+            return;
+        }
+        self.store.update(cx, |s, cx| s.rename_category(id, &name, cx));
+        self.stop_rename(window, cx);
+        crate::sync::run(self.store.clone(), cx);
+    }
+
+    fn stop_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(before) = self.renaming.take().and_then(|r| r.before) {
+            before.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn rename_row(&self, id: i64, input: Entity<TextInput>, cx: &mut Context<Self>) -> gpui::Div {
+        let name = input.read(cx).text.clone();
+        let taken = self.store.read(cx).category_name_taken(id, &name);
+        let ready = !taken && !name.trim().is_empty();
+        let save = small_button("rename-save", "Save", true);
+        div()
+            .w_full()
+            .py(u(6.))
+            .border_b_1()
+            .border_color(rgb(RULE))
+            // Before the field, which would only clear itself
+            .capture_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" && this.renaming.as_ref().is_some_and(|r| !r.input.read(cx).is_composing()) {
+                    cx.stop_propagation();
+                    this.stop_rename(window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(12.))
+                    .child(div().opacity(0.3).child(crate::sidebar::grip(1.)))
+                    .child(div().flex_1().min_w_0().child(input))
+                    .child(if ready { save.on_click(cx.listener(|this, _, window, cx| this.save_rename(window, cx))) } else { save.opacity(0.45).cursor_default() })
+                    .child(small_button("rename-cancel", "Cancel", false).on_click(cx.listener(|this, _, window, cx| this.stop_rename(window, cx)))),
+            )
+            .children(taken.then(|| div().pt(u(6.)).pl(u(30.)).text_size(u(12.)).text_color(rgb(crate::theme::BAD)).child(format!("You already have a category called {}", name.trim()))))
+    }
+
     fn drag_category_to(&mut self, from: usize, over: usize, n: usize, cx: &mut Context<Self>) {
+        self.renaming = None; // its row is taller
         let target = slide_targets(n, from, over);
         let drag = self.cat_drag.get_or_insert_with(||
             CatDrag { from, over: from, slots: vec![(0., 0.); n], since: Instant::now() }
@@ -397,6 +472,9 @@ impl Render for Settings {
 
         let category_rows = categories.into_iter().enumerate().map(|(i, c)| {
             let id = c.id;
+            if let Some(input) = self.renaming.as_ref().filter(|r| r.id == id).map(|r| r.input.clone()) {
+                return self.rename_row(id, input, cx).into_any_element();
+            }
             let name: SharedString = c.name.clone().into();
             let (a, b) = slots.get(i).copied().unwrap_or((0., 0.));
             let (preview_name, preview_w) = (name.clone(), preview_w.clone());
@@ -414,7 +492,8 @@ impl Render for Settings {
                 // The slot the held row came from stays open and faint
                 .when(held == Some(i), |d| d.opacity(0.3))
                 .child(crate::sidebar::grip(1.))
-                .child(div().flex_1().min_w_0().truncate().child(name))
+                .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                .child(small_button(("rename-category", id as usize), "Rename", false).on_click(cx.listener(move |this, _, window, cx| this.start_rename(id, &name, window, cx))))
                 .child(
                     small_button(("delete-category", id as usize), "Delete", false).on_click(cx.listener(move |this, _, _, cx| {
                         this.store.update(cx, |s, cx| s.remove_category(id, cx));
@@ -436,7 +515,9 @@ impl Render for Settings {
                     Animation::new(Duration::from_millis(SLIDE_MS)).with_easing(gpui::ease_out_quint()),
                     move |d, t| d.top(u((a + (b - a) * t) * ROW_H)),
                 )
+                .into_any_element()
         });
+        let category_rows: Vec<_> = category_rows.collect();
 
         let (drag_ids, drop_ids) = (category_ids.clone(), category_ids);
         let list = div()

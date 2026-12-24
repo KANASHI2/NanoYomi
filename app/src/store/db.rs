@@ -263,6 +263,9 @@ fn settings(d: &Data) -> Settings {
     if !p.nsfw_categories.is_empty() {
         list("nsfw_categories", "", p.nsfw_categories.iter().map(|c| int(*c)).collect());
     }
+    if !d.renamed_categories.is_empty() {
+        list("renamed_categories", "", d.renamed_categories.iter().map(|c| int(*c)).collect());
+    }
     if !d.deleted_category_uids.is_empty() {
         list("deleted_category_uids", "", d.deleted_category_uids.iter().map(|u| int(*u)).collect());
     }
@@ -364,6 +367,11 @@ fn apply_settings(d: &mut Data, scalars: HashMap<String, Sql>, items: Vec<(Strin
             "nsfw_categories" => {
                 if let Sql::Integer(c) = value {
                     d.prefs.nsfw_categories.push(c);
+                }
+            }
+            "renamed_categories" => {
+                if let Sql::Integer(c) = value {
+                    d.renamed_categories.push(c);
                 }
             }
             "deleted_category_uids" => {
@@ -972,6 +980,7 @@ mod tests {
             categories_changed: true,
             deleted_categories: vec!["Old".into(), "Older".into()],
             deleted_category_uids: vec![7, 8],
+            renamed_categories: vec![2],
             trackers: [(1, Login { access: "a".into(), refresh: "r".into(), expires: 16, user: "u".into(), user_id: 17, score_format: "POINT_100".into() })].into(),
         }
     }
@@ -1089,6 +1098,7 @@ mod tests {
         // Settings added since the file was written
         expected.prefs.pinned.clear();
         expected.deleted_category_uids.clear();
+        expected.renamed_categories.clear();
         expected.prefs.double_page = false;
         expected.prefs.shift_pages = false;
         expected.prefs.page_gap = 0;
