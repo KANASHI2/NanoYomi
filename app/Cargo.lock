@@ -3866,6 +3866,7 @@ dependencies = [
  "avif-decode",
  "base64 0.22.1",
  "block2 0.6.2",
+ "dirs 6.0.0",
  "flate2",
  "futures",
  "getrandom 0.3.4",

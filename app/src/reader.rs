@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -428,6 +428,100 @@ impl Reader {
                     Err(e) => this.status = e.into(),
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_screenshot(&mut self, cx: &mut Context<Self>) {
+        if self.pages.is_empty() || self.page >= self.pages.len() {
+            return;
+        }
+        let end = if self.showing_pair(cx) {
+            (self.page + 1).min(self.pages.len() - 1)
+        } else {
+            self.page
+        };
+        let items: Vec<(Value, usize, String)> = (self.page..=end)
+            .map(|i| {
+                let seg = self.segment(i);
+                let local_page = i.saturating_sub(seg.start) + 1;
+                let ch_name = crate::downloads::valid_name(
+                    self.chapters[seg.chapter]["name"].as_str().unwrap_or("chapter"),
+                    80,
+                );
+                (self.pages[i].clone(), local_page, ch_name)
+            })
+            .collect();
+        let manga_title = crate::downloads::valid_name(
+            self.manga["title"].as_str().unwrap_or("manga"),
+            80,
+        );
+        let dir = screenshot_dir(&self.store.read(cx).prefs().screenshot_dir);
+        let incognito = self.store.read(cx).prefs().incognito;
+
+        cx.spawn(async move |this, cx| {
+            let result: Result<Vec<PathBuf>, String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut prepared = Vec::with_capacity(items.len());
+                    for (page, local_page, ch_name) in items {
+                        let local = page["local"].as_str().map(PathBuf::from);
+                        let bytes = match local {
+                            Some(file) => std::fs::read(file).map_err(|e| e.to_string())?,
+                            None => {
+                                let key = page.to_string();
+                                if incognito {
+                                    page_cache::get_incognito(&key)
+                                } else {
+                                    page_cache::get(&key)
+                                }
+                                .ok_or_else(|| "Page not downloaded yet".to_string())?
+                            }
+                        };
+                        let ext = image::guess_format(&bytes)
+                            .ok()
+                            .and_then(|f| f.extensions_str().first().copied())
+                            .unwrap_or("png");
+                        let stem = format!("{ch_name} - p{local_page:03}");
+                        prepared.push((bytes, stem, ext));
+                    }
+
+                    let manga_dir = dir.join(&manga_title);
+                    std::fs::create_dir_all(&manga_dir).map_err(|e| e.to_string())?;
+                    let mut saved = Vec::with_capacity(prepared.len());
+                    for (bytes, stem, ext) in prepared {
+                        let out = unique_screenshot_path(&manga_dir, &stem, ext);
+                        std::fs::write(&out, bytes).map_err(|e| e.to_string())?;
+                        saved.push(out);
+                    }
+                    Ok(saved)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                let msg: SharedString = match result {
+                    Ok(paths) if paths.len() == 1 => format!("Saved {}", paths[0].display()).into(),
+                    Ok(paths) => {
+                        let folder = paths[0].parent().map(|p| p.display().to_string()).unwrap_or_default();
+                        format!("Saved {} pages to {folder}", paths.len()).into()
+                    }
+                    Err(e) => format!("Couldn't save page: {e}").into(),
+                };
+                this.notice = Some(msg.clone());
+                this.show_chrome(Duration::from_secs(4), cx);
+                cx.notify();
+
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(4)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.notice.as_ref() == Some(&msg) {
+                            this.notice = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
             });
         })
         .detach();
@@ -1164,7 +1258,7 @@ impl Reader {
             Mode::Paged => &[("Turn the page", "← →")],
             Mode::Vertical => &[("Scroll", "↑ ↓"), ("Change chapter", "← →")],
         };
-        let rest = [("Zoom", "+ −"), ("Reset zoom", "0"), ("Full screen", "F"), ("Open in browser", "B"), ("Close", "esc")];
+        let rest = [("Zoom", "+ −"), ("Reset zoom", "0"), ("Full screen", "F"), ("Open in browser", "B"), ("Save page", "S"), ("Close", "esc")];
         panel("keys-menu")
             .absolute()
             .right(crate::u(28.))
@@ -1250,6 +1344,7 @@ impl Reader {
             (_, "g") if self.mode == Mode::Vertical || self.double_page => self.cycle_page_gap(cx),
             (_, "f") => window.toggle_fullscreen(),
             (_, "b") => self.open_in_browser(cx),
+            (_, "s" | "S" | "س") if !ev.is_held => self.save_screenshot(cx),
             (Mode::Paged, "d") => self.set_double_page(!self.double_page, window, cx),
             (Mode::Paged, "o") if self.double_page => self.toggle_shift(window, cx),
             (Mode::Paged, "right") if ev.keystroke.modifiers.shift => self.step_single(self.forward(), window, cx),
@@ -1433,6 +1528,28 @@ impl Reader {
         })
         .detach();
     }
+}
+
+pub fn screenshot_dir(custom: &str) -> PathBuf {
+    if !custom.is_empty() {
+        return crate::portable::resolve(custom);
+    }
+    if let Some(data) = crate::portable::data() {
+        return data.join("screenshots");
+    }
+    dirs::picture_dir()
+        .map(|p| p.join("NanoYomi"))
+        .unwrap_or_else(|| PathBuf::from("screenshots"))
+}
+
+fn unique_screenshot_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let mut path = dir.join(format!("{stem}.{ext}"));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("{stem} ({n}).{ext}"));
+        n += 1;
+    }
+    path
 }
 
 fn start_page(series: Option<&crate::store::Series>, url: &str, start: usize) -> usize {

@@ -5,6 +5,7 @@ edition = "2024"
 license = "MPL-2.0"
 
 [dependencies]
+dirs = "6"
 gpui = { git = "https://github.com/SELECT-stupidity-FROM-discord/gpui", rev = "a56be14bf9e66e598f2f78c1d5f3ba053f69e65f" }
 # Without font-kit, GPUI on macOS uses a text system that draws nothing.
 gpui_platform = { git = "https://github.com/SELECT-stupidity-FROM-discord/gpui", rev = "a56be14bf9e66e598f2f78c1d5f3ba053f69e65f", features = ["font-kit", "wayland", "x11"] }
