@@ -4,12 +4,13 @@ use crate::u;
 use crate::browse::OpenManga;
 use crate::covers::{CARD_H, CARD_W, Covers, Fetch, cover, cover_with_downloads, download_icon, grid};
 use crate::images::ImageCache;
+use crate::input::{InputEvent, TextInput};
 use crate::registry::Registry;
 use crate::store::{Series, Store, ago, now_ms};
 use crate::segmented::Segmented;
 use crate::theme::rgb;
-use gpui::{AnimationExt, App, ClickEvent, Div, MouseButton, MouseDownEvent, Pixels, Point, Task, px};
-use crate::{ACCENT, ACCENT_TEXT, FAINT, LINE, MUTED, RULE, SURFACE, Source, TEXT, heading, pill};
+use gpui::{App, ClickEvent, Div, MouseButton, MouseDownEvent, Pixels, Point, Task, px};
+use crate::{ACCENT, ACCENT_TEXT, FAINT, LINE, MUTED, RULE, Source, TEXT, heading, pill};
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, SharedString, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListOffset, ListState,
     ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div, list,
@@ -19,6 +20,7 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use std::sync::Arc;
 
+mod controls;
 mod select;
 
 pub use select::bar_room;
@@ -61,6 +63,7 @@ enum Filter {
     All,
     New,
     Done,
+    Orphaned,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -86,9 +89,9 @@ impl Sort {
     /// The normal order's name, then the reversed one.
     fn directions(self) -> [&'static str; 2] {
         match self {
-            Sort::LastRead | Sort::LatestChapter => ["Newest first ↓", "Oldest first ↑"],
-            Sort::MostNew | Sort::Unread => ["Most first ↓", "Fewest first ↑"],
-            Sort::Title => ["A–Z ↑", "Z–A ↓"],
+            Sort::LastRead | Sort::LatestChapter => ["Newest first", "Oldest first"],
+            Sort::MostNew | Sort::Unread => ["Most first", "Fewest first"],
+            Sort::Title => ["A–Z", "Z–A"],
         }
     }
 
@@ -186,16 +189,17 @@ pub struct Library {
     reversed: bool,
     as_list: bool,
     relayout: bool,
-    filter_switch: Segmented,
-    /// Categories, as tabs. `category` is the chosen one's order, or None for all.
+    /// The categories you can pick from
     shelves: Vec<crate::store::Category>,
-    category: Option<i64>,
-    dial: Entity<crate::dial::Dial>,
-    /// Options for the dial, handed over when the controls are drawn.
-    dial_labels: Option<(Vec<String>, usize)>,
+    cats: controls::Cats,
+    /// The ones Continue reading follows
+    shelf_cats: controls::Cats,
+    cat_search: Entity<TextInput>,
     layout_switch: Segmented,
-    sort_open: bool,
-    sort_closed: Option<std::time::Instant>,
+    menu: Option<controls::Menu>,
+    menu_closed: Option<(controls::Menu, Instant)>,
+    /// What had the keyboard before the search field
+    menu_prev: Option<gpui::FocusHandle>,
     kept: usize,
     /// Library indexes after the filter and sort.
     shown: Vec<usize>,
@@ -213,7 +217,7 @@ pub struct Library {
     /// Downloaded chapter counts by source and title, for drawn cards.
     pub on_disk: std::collections::HashMap<(String, String), usize>,
     disk_seen: u64,
-    built_view: Option<(Option<i64>, Filter, Sort, bool)>,
+    built_view: Option<(controls::Cats, Filter, Sort, bool)>,
     fresh_total: usize,
     picks: select::Picks,
     _subs: Vec<Subscription>,
@@ -321,7 +325,11 @@ pub(crate) fn shelf_arrow(
 
 impl Library {
     pub fn new(store: Entity<Store>, registry: Entity<Registry>, cache: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
-        let dial = gpui::AppContext::new(cx, crate::dial::Dial::new);
+        let cat_search = gpui::AppContext::new(cx, |cx| {
+            let mut input = TextInput::new("Find a category", cx);
+            input.compact = true;
+            input
+        });
         let downloads = crate::downloads::get(cx);
         let subs = vec![
             cx.observe(&downloads, |this, _, cx| {
@@ -330,15 +338,8 @@ impl Library {
                     cx.notify();
                 }
             }),
-            cx.subscribe(&dial, |this, _, p: &crate::dial::Picked, cx| {
-                this.category = if p.0 == 0 { None } else { this.shelves.get(p.0 - 1).map(|c| c.id) };
-                // Continue reading is rebuilt for the category, from its start
-                this.data_gen += 1;
-                this.shelf_anim = None;
-                this.shelf_scroll.set_offset(Default::default());
-                this.relayout = true;
-                cx.notify();
-            }),
+            cx.observe(&cat_search, |_, _, cx| cx.notify()),
+            cx.subscribe(&cat_search, |this, _, _: &InputEvent, cx| this.tick_first(cx)),
             cx.observe(&store, |this, _, cx| {
                 this.data_gen += 1;
                 cx.notify();
@@ -346,6 +347,9 @@ impl Library {
             cx.observe(&registry, |this, registry, cx| {
                 // A source's folder needs its language, known once it loads
                 this.on_disk.clear();
+                if this.filter == Filter::Orphaned {
+                    this.built_view = None;
+                }
                 if registry.read(cx).ready && !this.checked {
                     this.checked = true;
                     this.check_for_updates(cx);
@@ -354,14 +358,13 @@ impl Library {
             }),
         ];
         let as_list = std::env::var("NANO_LIBRARY").as_deref() == Ok("list");
-        let filter_switch = Segmented::new(&["All", "New chapters", "Caught up"], 0);
-        let layout_switch = Segmented::new(&["Grid", "List"], usize::from(as_list));
+        let layout_switch = Segmented::icons(&["Grid", "List"], &["icons/grid.svg", "icons/rows.svg"], usize::from(as_list));
+        let cats = controls::Cats { ids: store.read(cx).prefs().start_on.parse().into_iter().collect(), all: false };
         Library {
             shelves: vec![],
-            category: store.read(cx).prefs().start_on.parse().ok(),
-            dial,
-            dial_labels: None,
-            filter_switch,
+            shelf_cats: cats.clone(),
+            cats,
+            cat_search,
             layout_switch,
             updates_page: false,
             page_seen: false,
@@ -397,8 +400,9 @@ impl Library {
             // NANO_LIBRARY=list starts in the list view (for testing).
             as_list,
             relayout: false,
-            sort_open: false,
-            sort_closed: None,
+            menu: None,
+            menu_closed: None,
+            menu_prev: None,
             kept: 0,
             shown: vec![],
             shelf: vec![],
@@ -605,9 +609,9 @@ impl Library {
     fn item(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         match self.items.get(ix).copied() {
             Some(Item::Heading) => {
-                // Counts follow the picked category
+                // Counts follow the picked categories
                 let (series, new) = (0..self.library_len)
-                    .filter(|&i| self.category.is_none_or(|c| self.series[i].categories.contains(&c)))
+                    .filter(|&i| self.cats.fit(&self.series[i].categories))
                     .fold((0, 0), |(series, new), i| (series + 1, new + self.stats[i].unread));
                 if self.updates_page {
                     return self.title("Updates", format!("{} NEW IN YOUR LIBRARY", self.fresh_total), cx);
@@ -857,153 +861,6 @@ impl Library {
                     self.store.clone(),
                     undo_count,
                 ))
-            })
-            .into_any_element()
-    }
-
-    pub fn dial_open(&self, cx: &App) -> bool {
-        self.dial.read(cx).is_open()
-    }
-
-    fn controls(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let sort = (self.direction_button(cx).into_any_element(), self.sort_menu(cx));
-        div()
-            .w_full()
-            .px(u(PAD))
-            .pt(u(36.))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(u(10.))
-            .child(if self.shelves.is_empty() {
-                Self::section_title("EVERYTHING").into_any_element()
-            } else {
-                if let Some((labels, at)) = self.dial_labels.take() {
-                    self.dial.update(cx, |d, _| d.set(labels, at));
-                }
-                self.dial.clone().into_any_element()
-            })
-            .child(self.filter_switch.render("filter", cx.listener(|this, i: &usize, _, cx| {
-                this.filter_switch.pick(*i);
-                this.filter = [Filter::All, Filter::New, Filter::Done][*i];
-                this.relayout = true;
-                cx.notify();
-            })))
-            .child(
-                self.flow.piece(crate::flow::PIECE, div().ml_auto().flex().flex_wrap().gap(u(10.)).child(div().flex().gap(u(6.)).child(sort.0).child(sort.1)).child(self.select_button(cx)).child(self.layout_switch.render("layout", cx.listener(|this, i: &usize, _, cx| {
-                    this.layout_switch.pick(*i);
-                    this.as_list = *i == 1;
-                    this.relayout = true;
-                    cx.notify();
-                })))),
-            )
-            .into_any_element()
-    }
-
-    fn direction_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("sort-direction")
-            .h(u(40.))
-            .w(u(130.))
-            .flex_none()
-            .rounded(u(20.))
-            .border_1()
-            .border_color(rgb(LINE))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(crate::theme::ROW)))
-            .text_size(u(13.))
-            .text_color(rgb(crate::BODY))
-            .child(self.sort.directions()[usize::from(self.reversed)])
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.reversed = !this.reversed;
-                this.relayout = true;
-                cx.notify();
-            }))
-    }
-
-    fn sort_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.sort_open;
-        let button = div()
-            .id("sort")
-            .h(u(40.))
-            .w(u(146.))
-            .px(u(16.))
-            .rounded(u(20.))
-            .border_1()
-            .border_color(rgb(LINE))
-            .flex()
-            .items_center()
-            .gap(u(8.))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(crate::theme::ROW)))
-            .child(div().flex_1().min_w_0().truncate().text_size(u(13.)).text_color(rgb(crate::BODY)).child(self.sort.label()))
-            .child(
-                gpui::svg()
-                    .path("icons/chevron.svg")
-                    .flex_none()
-                    .size(u(14.))
-                    .text_color(rgb(MUTED))
-                    .when(open, |d| d.with_transformation(gpui::Transformation::rotate(gpui::radians(std::f32::consts::PI)))),
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                // The click that closes the menu also lands on the button, so don't reopen it.
-                let just_closed = this.sort_closed.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(300));
-                this.sort_open = !this.sort_open && !just_closed;
-                cx.notify();
-            }));
-        let current = self.sort;
-        let items = Sort::ALL.map(|sort| {
-            let on = sort == current;
-            div()
-                .id(sort.label())
-                .px(u(12.))
-                .py(u(8.))
-                .rounded(u(7.))
-                .text_size(u(13.))
-                .cursor_pointer()
-                .text_color(rgb(if on { ACCENT_TEXT } else { crate::BODY }))
-                .when(on, |d| d.bg(rgb(crate::HOVER)))
-                .hover(|d| d.bg(rgb(crate::HOVER)).text_color(rgb(if on { ACCENT_TEXT } else { TEXT })))
-                .child(sort.label())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    // A different sort starts in its normal order
-                    this.reversed &= this.sort == sort;
-                    this.sort = sort;
-                    this.sort_open = false;
-                    this.relayout = true;
-                    cx.notify();
-                }))
-        });
-        let panel = div()
-            .id("sort-menu")
-            .mt(u(6.))
-            .w(u(146.))
-            .p(u(5.))
-            .rounded(u(10.))
-            .border_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(SURFACE))
-            .shadow_lg()
-            .occlude()
-            .children(items)
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.sort_open = false;
-                this.sort_closed = Some(std::time::Instant::now());
-                cx.notify();
-            }));
-        // Drawn after the cards so it sits on top of them.
-        div()
-            .flex_none()
-            .relative()
-            .child(button)
-            .when(open, |d| {
-                let panel = panel.absolute().left_0().with_animation("sort-in", gpui::Animation::new(std::time::Duration::from_millis(140)).with_easing(gpui::ease_out_quint()), |d, t| {
-                    d.opacity(t).top(u(40. - 6. * (1. - t)))
-                });
-                d.child(gpui::deferred(panel).with_priority(1))
             })
             .into_any_element()
     }
@@ -1294,7 +1151,7 @@ impl Render for Library {
         let undo_count = self.store.read(cx).history_undo().len();
         self.undo_count = undo_count;
         let data_key = (self.data_gen, self.updates_page);
-        let same_view = self.built_view == Some((self.category, self.filter, self.sort, self.reversed));
+        let same_view = self.built_view == Some((self.cats.clone(), self.filter, self.sort, self.reversed));
         let disk = crate::downloads::disk_gen();
         if self.disk_seen != disk {
             self.disk_seen = disk;
@@ -1314,12 +1171,12 @@ impl Render for Library {
             }).unzip();
             self.library_len = self.series.len();
             self.shelves = store.categories().into_iter().filter(|c| !store.hides_category(c.id)).collect();
-            if self.category.is_some_and(|id| !self.shelves.iter().any(|c| c.id == id)) {
-                self.category = None;
+            for cats in [&mut self.cats, &mut self.shelf_cats] {
+                cats.ids.retain(|id| self.shelves.iter().any(|c| c.id == *id));
             }
             let reading: Vec<Series> = store.history().into_iter()
                 .filter(|s| !store.hides_series(crate::store::Area::History, s))
-                .filter(|s| self.category.is_none_or(|c| s.categories.contains(&c)))
+                .filter(|s| self.shelf_cats.fit(&s.categories))
                 .take(CONTINUE_READING_SIZE)
                 .cloned()
                 .map(|mut s| {
@@ -1374,18 +1231,10 @@ impl Render for Library {
             self.built_data = Some(data_key);
             self.built_view = None;
         }
-        let view_key = (self.category, self.filter, self.sort, self.reversed);
-        if self.built_view != Some(view_key) {
-            let labels: Vec<String> = std::iter::once("All".to_string()).chain(self.shelves.iter().map(|c| c.name.clone())).collect();
-            let at = self.category.and_then(|id| self.shelves.iter().position(|c| c.id == id)).map_or(0, |p| p + 1);
-            self.dial_labels = Some((labels, at));
+        let view_key = Some((self.cats.clone(), self.filter, self.sort, self.reversed));
+        if self.built_view != view_key {
             let mut shown: Vec<usize> = (0..self.library_len)
-                .filter(|&i| self.category.is_none_or(|o| self.series[i].categories.contains(&o)))
-                .filter(|&i| match self.filter {
-                    Filter::All => true,
-                    Filter::New => self.stats[i].unread > 0,
-                    Filter::Done => self.stats[i].caught_up,
-                })
+                .filter(|&i| self.cats.fit(&self.series[i].categories) && self.passes(i, self.filter, cx))
                 .collect();
             let latest = |i: usize| self.series[i].chapters.iter().filter_map(|c| c["dateUpload"].as_i64()).max().unwrap_or(0);
             match self.sort {
@@ -1405,7 +1254,7 @@ impl Render for Library {
             }
             self.shown = shown;
             self.keep_shown_picks();
-            self.built_view = Some(view_key);
+            self.built_view = view_key;
         }
 
         let mut items = vec![Item::Heading];

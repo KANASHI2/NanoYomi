@@ -3,7 +3,7 @@
 use crate::{LINE, MUTED, TEXT, u};
 use crate::theme::rgb;
 use gpui::{
-    Animation, AnimationExt, App, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Animation, AnimationExt, App, AppContext, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -13,6 +13,8 @@ const MOVE: Duration = Duration::from_millis(200);
 
 pub struct Segmented {
     labels: Vec<SharedString>,
+    /// Drawn in place of the labels, which become tips.
+    icons: Vec<&'static str>,
     pub selected: usize,
     /// Each option's left edge and width, measured after layout.
     spots: Rc<RefCell<Vec<(f32, f32)>>>,
@@ -26,7 +28,11 @@ pub struct Segmented {
 
 impl Segmented {
     pub fn new(labels: &[&str], selected: usize) -> Self {
-        Segmented { labels: labels.iter().map(|l| SharedString::from(l.to_string())).collect(), selected, spots: Default::default(), from: None, moves: 0, began: Cell::new(None) }
+        Segmented { labels: labels.iter().map(|l| SharedString::from(l.to_string())).collect(), icons: vec![], selected, spots: Default::default(), from: None, moves: 0, began: Cell::new(None) }
+    }
+
+    pub fn icons(labels: &[&str], icons: &[&'static str], selected: usize) -> Self {
+        Segmented { icons: icons.to_vec(), ..Self::new(labels, selected) }
     }
 
     /// For owners whose options or choice can change from elsewhere.
@@ -75,10 +81,11 @@ impl Segmented {
         let items = self.labels.iter().enumerate().map(|(i, label)| {
             let on = i == self.selected;
             let on_pick = on_pick.clone();
+            let icon = self.icons.get(i).copied();
             let item = div()
                 .id(SharedString::from(format!("{id}-option-{i}")))
                 .h(u(32.))
-                .px(u(14.))
+                .px(u(if icon.is_some() { 10.5 } else { 14. }))
                 .rounded(u(16.))
                 .flex()
                 .items_center()
@@ -89,7 +96,14 @@ impl Segmented {
                 // Until the first layout is measured, the chosen option paints its own highlight.
                 .when(on && !measured, |d| d.bg(rgb(crate::theme::SEL)).text_color(rgb(crate::theme::ON_SEL)))
                 .when(!on, |d| d.text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(TEXT))))
-                .child(label.clone())
+                .map(|d| match icon {
+                    Some(path) => {
+                        let tip = label.clone();
+                        d.child(gpui::svg().path(path).size(u(15.)).text_color(rgb(if on { crate::theme::ON_SEL } else { MUTED })))
+                            .tooltip(move |_, cx| cx.new(|_| crate::Tip(tip.clone())).into())
+                    }
+                    None => d.child(label.clone()),
+                })
                 .when(!on, |d| d.on_click(move |_, window, cx| on_pick(&i, window, cx)));
             match (slide, spots.get(i).copied()) {
                 (Some(slide), Some((x, w))) => item

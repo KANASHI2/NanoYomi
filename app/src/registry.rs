@@ -101,6 +101,11 @@ impl Registry {
         self.sources.iter().find(|s| s.id == id).map(|s| Source { host: self.host.clone(), id: s.id.clone(), name: s.name.clone(), lang: s.lang.clone(), base_url: s.base_url.clone(), installed: true })
     }
 
+    /// Whether the extension behind a saved series is gone
+    pub fn orphaned(&self, id: &str) -> bool {
+        self.ready && !self.sources.iter().any(|s| s.id == id)
+    }
+
     /// The installed source whose downloads folder is named `dir`, like "MangaDex (EN)".
     pub fn by_folder(&self, dir: &str) -> Option<Source> {
         let s = self.sources.iter().find(|s| crate::downloads::valid_name(&format!("{} ({})", s.name, s.lang.to_uppercase()), 240) == dir)?;
