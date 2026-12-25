@@ -12,8 +12,11 @@ use std::sync::Arc;
 // Fixed for now. Could scale with RAM.
 pub const BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
-/// Long webtoon strips are split into tiles no taller than this.
-pub const TILE_H: u32 = 4096;
+/// Pages up to this tall are drawn in one piece.
+const WHOLE_H: u32 = 4096;
+
+/// Taller ones are cut into tiles of this height.
+const TILE_H: u32 = 1024;
 
 pub type Picture = Arc<Vec<Arc<RenderImage>>>;
 
@@ -101,6 +104,17 @@ impl ImageCache {
 /// A full-size page can take 15+ MB while it decodes.
 static DECODE_SLOTS: async_lock::Semaphore = async_lock::Semaphore::new(2);
 
+/// A tall page can take 100 MB while it decodes.
+static TALL_SLOT: async_lock::Semaphore = async_lock::Semaphore::new(1);
+
+/// Waits while another tall page decodes. Hold it until done.
+pub async fn tall_slot(size: Option<(u32, u32)>) -> Option<async_lock::SemaphoreGuard<'static>> {
+    if size?.1 <= WHOLE_H {
+        return None;
+    }
+    Some(TALL_SLOT.acquire().await)
+}
+
 /// Reads and deletes a file the host downloaded, then decodes it. Run it off the main thread.
 pub async fn decode_file(
     path: PathBuf,
@@ -119,6 +133,11 @@ pub async fn decode_bytes(
     let image = open(&bytes)?;
     drop(bytes);
     Ok(Arc::new(decode(image).into_iter().map(to_render).collect()))
+}
+
+/// Width and height from the header. AVIF has none here.
+pub fn size(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()
 }
 
 /// The image crate has no AVIF decoder, so those go through rav1d.
@@ -161,7 +180,7 @@ pub fn fit(w: u32, h: u32) -> impl FnOnce(DynamicImage) -> Vec<DynamicImage> {
 pub fn fit_width(w: u32) -> impl FnOnce(DynamicImage) -> Vec<DynamicImage> {
     move |img| {
         let img = if img.width() > w { img.thumbnail(w, u32::MAX) } else { img };
-        if img.height() <= TILE_H {
+        if img.height() <= WHOLE_H {
             return vec![img];
         }
         (0..img.height()).step_by(TILE_H as usize).map(|y| img.crop_imm(0, y, img.width(), TILE_H.min(img.height() - y))).collect()
@@ -220,6 +239,15 @@ mod tests {
     }
 
     #[test]
+    fn sizes_come_from_the_header() {
+        let mut png = std::io::Cursor::new(vec![]);
+        DynamicImage::new_rgb8(9, 135).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        assert_eq!(size(&png), Some((9, 135)));
+        assert_eq!(size(b"<html>not found</html>"), None);
+    }
+
+    #[test]
     fn evicts_least_recently_used_within_budget() {
         let one = 10 * 10 * 4;
         let mut c = ImageCache::new(3 * one);
@@ -266,5 +294,19 @@ mod tests {
         assert!(tiles.iter().all(|t| t.width() == 720 && t.height() <= TILE_H));
         assert_eq!(tiles.iter().map(|t| t.height()).sum::<u32>(), 9000); // 10000 * 720/800
         assert_eq!(fit_width(720)(red(500, 700)).len(), 1);
+        assert_eq!(fit_width(720)(red(720, WHOLE_H)).len(), 1, "an ordinary page has no joins");
+    }
+
+    #[test]
+    fn tall_pages_decode_one_at_a_time() {
+        use futures::FutureExt;
+        let tall = Some((800, 13_500));
+        let first = tall_slot(tall).now_or_never().flatten();
+        assert!(first.is_some());
+        assert!(tall_slot(tall).now_or_never().is_none(), "the second waits");
+        assert!(matches!(tall_slot(Some((800, 1475))).now_or_never(), Some(None)), "an ordinary page doesn't");
+        assert!(matches!(tall_slot(None).now_or_never(), Some(None)));
+        drop(first);
+        assert!(tall_slot(tall).now_or_never().flatten().is_some());
     }
 }

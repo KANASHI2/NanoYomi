@@ -14,10 +14,13 @@ struct Glide {
     at: Option<Instant>,
 }
 
+/// Turning the wheel back drops what was left
+pub(crate) fn add(left: f32, by: f32) -> f32 {
+    if left * by < 0. { by } else { left + by }
+}
+
 impl Glide {
-    /// Turning the wheel back drops what was left
     fn push(&mut self, by: Point<f32>) {
-        let add = |left: f32, by: f32| if left * by < 0. { by } else { left + by };
         self.left = point(add(self.left.x, by.x), add(self.left.y, by.y));
     }
 
