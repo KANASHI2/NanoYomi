@@ -61,6 +61,7 @@ enum Filter {
     All,
     New,
     Done,
+    Orphaned,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -346,6 +347,9 @@ impl Library {
             cx.observe(&registry, |this, registry, cx| {
                 // A source's folder needs its language, known once it loads
                 this.on_disk.clear();
+                if this.filter == Filter::Orphaned {
+                    this.built_view = None;
+                }
                 if registry.read(cx).ready && !this.checked {
                     this.checked = true;
                     this.check_for_updates(cx);
@@ -354,7 +358,7 @@ impl Library {
             }),
         ];
         let as_list = std::env::var("NANO_LIBRARY").as_deref() == Ok("list");
-        let filter_switch = Segmented::new(&["All", "New chapters", "Caught up"], 0);
+        let filter_switch = Segmented::new(&["All", "New chapters", "Caught up", "Orphaned"], 0);
         let layout_switch = Segmented::icons(&["Grid", "List"], &["icons/grid.svg", "icons/rows.svg"], usize::from(as_list));
         Library {
             shelves: vec![],
@@ -885,7 +889,7 @@ impl Library {
             })
             .child(self.filter_switch.render("filter", cx.listener(|this, i: &usize, _, cx| {
                 this.filter_switch.pick(*i);
-                this.filter = [Filter::All, Filter::New, Filter::Done][*i];
+                this.filter = [Filter::All, Filter::New, Filter::Done, Filter::Orphaned][*i];
                 this.relayout = true;
                 cx.notify();
             })))
@@ -1385,6 +1389,7 @@ impl Render for Library {
                     Filter::All => true,
                     Filter::New => self.stats[i].unread > 0,
                     Filter::Done => self.stats[i].caught_up,
+                    Filter::Orphaned => self.registry.read(cx).orphaned(&self.series[i].source),
                 })
                 .collect();
             let latest = |i: usize| self.series[i].chapters.iter().filter_map(|c| c["dateUpload"].as_i64()).max().unwrap_or(0);
