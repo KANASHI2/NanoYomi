@@ -20,6 +20,13 @@ pub struct SourceInfo {
     pub base_url: String,
 }
 
+impl SourceInfo {
+    /// The name, with the language when it isn't English
+    pub fn label(&self) -> String {
+        if self.lang.is_empty() || self.lang == "all" || self.lang == "en" { self.name.clone() } else { format!("{} · {}", self.name, self.lang) }
+    }
+}
+
 pub struct Registry {
     host: Arc<Host>,
     data_dir: PathBuf,

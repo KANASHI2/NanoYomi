@@ -428,10 +428,10 @@ impl Library {
             return;
         }
         let targets: Vec<(Source, Value, Arc<Vec<Value>>, bool)> = {
-            let registry = self.registry.read(cx);
+            let (registry, store) = (self.registry.read(cx), self.store.read(cx));
             // A caught up series may have ended since
             let may_end = |s: &Series| s.manga["status"].as_i64() != Some(COMPLETED) && s.stats().caught_up;
-            self.store.read(cx).library().iter().filter_map(|s| Some((registry.source(&s.source)?, s.manga.clone(), s.chapters.clone(), may_end(s)))).collect()
+            store.library().iter().filter(|s| !store.prefs().pauses(s)).filter_map(|s| Some((registry.source(&s.source)?, s.manga.clone(), s.chapters.clone(), may_end(s)))).collect()
         };
         if targets.is_empty() {
             return self.note_check("Nothing to check".into(), cx);
@@ -440,10 +440,17 @@ impl Library {
         cx.spawn(async move |this, cx| {
             let (mut found, mut reached) = (0, false);
             for (done, (source, manga, existing_chapters, details)) in targets.into_iter().enumerate() {
-                let _ = this.update(cx, |this, cx| {
+                let url = manga["url"].as_str().unwrap_or_default();
+                let wanted = this.update(cx, |this, cx| {
                     this.checking = Some((done, total));
                     cx.notify();
+                    // It may have been paused since the check began
+                    let store = this.store.read(cx);
+                    store.get(&source.id, url).is_some_and(|s| !store.prefs().pauses(s))
                 });
+                if !wanted.unwrap_or(false) {
+                    continue;
+                }
                 let result = source.call(cx, "update", json!({ "manga": manga, "chapters": existing_chapters.as_slice(), "needsDetails": details })).await;
                 let Ok(v) = result else { continue };
                 reached = true;

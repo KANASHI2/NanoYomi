@@ -259,13 +259,16 @@ fn settings(d: &Data) -> Settings {
     };
     let strings = |v: &[String]| v.iter().map(|s| text(s)).collect::<Vec<_>>();
     // A plain list that is empty needs no marker, only the entries of a map do.
-    for (key, values) in [("source_order", strings(&p.source_order)), ("pinned", strings(&p.pinned)), ("nsfw_sources", strings(&p.nsfw_sources)), ("mixed_sources", strings(&p.mixed_sources)), ("deleted_categories", strings(&d.deleted_categories))] {
+    for (key, values) in [("source_order", strings(&p.source_order)), ("pinned", strings(&p.pinned)), ("nsfw_sources", strings(&p.nsfw_sources)), ("mixed_sources", strings(&p.mixed_sources)), ("paused_sources", strings(&p.paused_sources)), ("deleted_categories", strings(&d.deleted_categories))] {
         if !values.is_empty() {
             list(key, "", values);
         }
     }
     if !p.nsfw_categories.is_empty() {
         list("nsfw_categories", "", p.nsfw_categories.iter().map(|c| int(*c)).collect());
+    }
+    if !p.paused_categories.is_empty() {
+        list("paused_categories", "", p.paused_categories.iter().map(|c| int(*c)).collect());
     }
     if !d.renamed_categories.is_empty() {
         list("renamed_categories", "", d.renamed_categories.iter().map(|c| int(*c)).collect());
@@ -370,10 +373,16 @@ fn apply_settings(d: &mut Data, scalars: HashMap<String, Sql>, items: Vec<(Strin
             "pinned" => d.prefs.pinned.extend(word()),
             "nsfw_sources" => d.prefs.nsfw_sources.extend(word()),
             "mixed_sources" => d.prefs.mixed_sources.extend(word()),
+            "paused_sources" => d.prefs.paused_sources.extend(word()),
             "deleted_categories" => d.deleted_categories.extend(word()),
             "nsfw_categories" => {
                 if let Sql::Integer(c) = value {
                     d.prefs.nsfw_categories.push(c);
+                }
+            }
+            "paused_categories" => {
+                if let Sql::Integer(c) = value {
+                    d.prefs.paused_categories.push(c);
                 }
             }
             "renamed_categories" => {
@@ -981,6 +990,8 @@ mod tests {
                 hide_cover_labels: true,
                 hide_cover_count: true,
                 last_chapter_check: 18,
+                paused_sources: vec!["8".into()],
+                paused_categories: vec![2],
                 nsfw: Nsfw { all: true, mixed: true, library: true, updates: true, history: true, downloaded: true, sources: true, extensions: true },
                 nsfw_sources: vec!["5".into(), "6".into()],
                 mixed_sources: vec!["7".into()],
@@ -1124,6 +1135,8 @@ mod tests {
         expected.prefs.download_badge = false;
         (expected.prefs.hide_cover_dim, expected.prefs.hide_cover_labels, expected.prefs.hide_cover_count) = (false, false, false);
         expected.prefs.last_chapter_check = 0;
+        expected.prefs.paused_sources.clear();
+        expected.prefs.paused_categories.clear();
         expected.categories[0].modified = 0;
         (expected.prefs.migrate_skip_chapters, expected.prefs.migrate_skip_categories, expected.prefs.migrate_delete_downloads) = (false, false, false);
         for l in expected.trackers.values_mut() {
