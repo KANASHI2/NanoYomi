@@ -753,10 +753,45 @@ impl MangaView {
                 })
                 .collect();
             let nothing = choices.is_empty();
+            let own = {
+                let store = self.store.read(cx);
+                store.get(&self.source.id, self.url()).filter(|s| s.in_library).map(|s| (s.auto_download, store.prefs().auto_downloads(&s.categories)))
+            };
+            let auto = own.map(|(own, follows)| {
+                let options = [("auto-follow", "Follow Settings", None), ("auto-always", "Always download", Some(true)), ("auto-never", "Never download", Some(false))].map(|(id, label, value)| {
+                    let on = own == value;
+                    div()
+                        .id(id)
+                        .px(u(12.))
+                        .py(u(7.))
+                        .flex()
+                        .justify_between()
+                        .gap(u(12.))
+                        .rounded(u(6.))
+                        .text_size(u(13.))
+                        .cursor_pointer()
+                        .when(on, |d| d.bg(rgb(crate::HOVER)).text_color(rgb(crate::ACCENT_TEXT)))
+                        .hover(|s| s.bg(rgb(crate::HOVER)))
+                        .child(label)
+                        .when(value.is_none(), |d| d.child(mono(div()).text_color(rgb(FAINT)).child(if follows { "on" } else { "off" })))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let (source, url) = (this.source.id.clone(), this.url().to_string());
+                            this.store.update(cx, |s, cx| s.set_auto_download(&source, &url, value, cx));
+                            cx.notify();
+                        }))
+                });
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(u(2.))
+                    .child(div().h(px(1.)).my(u(5.)).bg(rgb(LINE)))
+                    .child(div().px(u(12.)).pt(u(3.)).pb(u(2.)).text_size(u(12.)).text_color(rgb(MUTED)).child("When a new chapter comes out"))
+                    .children(options)
+            });
             let panel = div()
                 .id("download-choices")
                 .occlude()
-                .w(u(220.))
+                .w(u(240.))
                 .p(u(5.))
                 .rounded(u(10.))
                 .border_1()
@@ -765,6 +800,7 @@ impl MangaView {
                 .shadow_lg()
                 .children(choices)
                 .when(nothing, |d| d.child(div().px(u(12.)).py(u(7.)).text_size(u(13.)).text_color(rgb(MUTED)).child("Nothing left to download")))
+                .children(auto)
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.dl_menu = false;
                     this.dl_closed = Some(std::time::Instant::now());
