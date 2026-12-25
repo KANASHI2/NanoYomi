@@ -624,6 +624,7 @@ impl Root {
             cx.subscribe_in(&menu, window, |this, _, ev: &OpenManga, window, cx| this.open_manga(ev, window, cx)),
             cx.subscribe_in(&menu, window, |this, _, ev: &saved::OpenSaved, window, cx| this.open_saved(ev, window, cx)),
             cx.subscribe_in(&menu, window, |this, _, ev: &Resume, window, cx| this.resume(ev, window, cx)),
+            cx.subscribe(&menu, |this, _, ev: &menu::Select, cx| this.library.update(cx, |l, cx| l.pick_first((ev.0.clone(), ev.1.clone()), cx))),
             cx.observe(&registry, |this, _, cx| this.sync_nsfw(cx)),
             cx.subscribe_in(&browse, window, |this, _, ev: &OpenManga, window, cx| this.open_manga(ev, window, cx)),
             cx.subscribe_in(&global, window, |this, _, ev: &OpenManga, window, cx| this.open_manga(ev, window, cx)),
@@ -709,6 +710,7 @@ impl Root {
         self.menu.update(cx, |m, cx| m.close(cx));
         self.library.update(cx, |l, cx| {
             l.updates_page = tab == Tab::Updates;
+            l.stop_picking(cx);
             // Recount on coming back, in case files changed outside Nano
             l.on_disk.clear();
             cx.notify();
@@ -801,6 +803,7 @@ impl Root {
             }
             cx.notify();
         });
+        self.library.update(cx, |l, cx| l.stop_picking(cx));
         self.migrate = Some((view, sub));
         cx.notify();
     }
@@ -935,6 +938,8 @@ impl Root {
                     if !manga.update(cx, |m, cx| m.close_overlay(cx)) {
                         this.close_manga(cx);
                     }
+                } else if this.library.update(cx, |l, cx| l.escape(cx)) {
+                    cx.stop_propagation();
                 } else if !cfg!(target_os = "macos") && window.is_fullscreen() && !this.checking(cx) {
                     // macOS does this by itself
                     cx.stop_propagation();

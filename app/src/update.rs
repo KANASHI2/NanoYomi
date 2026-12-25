@@ -130,7 +130,7 @@ impl Render for Banner {
             .id("update-banner")
             .occlude()
             .absolute()
-            .bottom(u(24.))
+            .bottom(u(24. + crate::library::bar_room()))
             .right(u(24.))
             .h(u(40.))
             .pl(u(16.))

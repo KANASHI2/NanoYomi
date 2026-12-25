@@ -905,6 +905,8 @@ pub struct Store {
     /// What was just removed from the library, for Undo, and when
     library_undo: Vec<Series>,
     library_undo_at: Instant,
+    group_note: Option<GroupNote>,
+    group_note_at: Instant,
     data: Data,
     saving: bool,
     dirty: bool,
@@ -1104,6 +1106,8 @@ impl Store {
             history_undo_gen: 0,
             library_undo: vec![],
             library_undo_at: Instant::now(),
+            group_note: None,
+            group_note_at: Instant::now(),
             path,
             db: Arc::new(Mutex::new(db)),
             data,
@@ -1202,19 +1206,8 @@ impl Store {
         {
             s.set_progress(p);
         }
-        let after = s.read_number();
         let after_progress = s.progress.clone();
-        if after > before {
-            let now = now_ms();
-            let moved: Vec<usize> = (0..s.tracks.len()).filter(|&i| crate::track::advance(&mut s.tracks[i], after, now)).collect();
-            if !moved.is_empty() {
-                let key = (s.source.clone(), s.url().to_string());
-                for i in moved {
-                    let t = self.data.series[ix].tracks[i].clone();
-                    self.push_track(key.clone(), t, cx);
-                }
-            }
-        }
+        self.advance_tracks(ix, before, cx);
         if after_progress.is_some() && after_progress != before_progress {
             self.history_undo.clear();
         }
@@ -1222,6 +1215,21 @@ impl Store {
         self.save_soon(cx);
         cx.notify();
         out
+    }
+
+    /// Tells the trackers when more has been read than `before`.
+    fn advance_tracks(&mut self, ix: usize, before: f32, cx: &mut Context<Self>) {
+        let s = &mut self.data.series[ix];
+        let after = s.read_number();
+        if after <= before {
+            return;
+        }
+        let now = now_ms();
+        let moved: Vec<Track> = s.tracks.iter_mut().filter_map(|t| crate::track::advance(t, after, now).then(|| t.clone())).collect();
+        let key = (s.source.clone(), s.url().to_string());
+        for t in moved {
+            self.push_track(key.clone(), t, cx);
+        }
     }
 
     pub fn dir(&self) -> std::path::PathBuf {
@@ -1251,17 +1259,85 @@ impl Store {
         &self.library_undo
     }
 
-    pub fn remove_from_library(&mut self, source: &str, url: &str, cx: &mut Context<Self>) {
-        let now = now_ms();
-        let removed = self.edit_series(cx, |series| {
-            let s = find_series(series, source, url).map(|ix| &mut series[ix]).filter(|s| s.in_library)?;
-            let old = s.clone();
-            s.in_library = false;
-            s.added_at = now;
-            Some(old)
+    /// Changes several series at once, by source and url.
+    pub fn edit_group(&mut self, keys: &[(String, String)], cx: &mut Context<Self>, mut f: impl FnMut(&mut Series)) {
+        self.edit_series(cx, |series| {
+            for (source, url) in keys {
+                if let Some(ix) = find_series(series, source, url) {
+                    f(&mut series[ix]);
+                }
+            }
         });
-        let Some(old) = removed else { return };
-        self.library_undo.push(old);
+    }
+
+    /// What was just done to several series.
+    pub fn group_note(&self) -> Option<&GroupNote> {
+        self.group_note.as_ref()
+    }
+
+    pub fn mark_group(&mut self, keys: &[(String, String)], read: bool, cx: &mut Context<Self>) {
+        let mut marked = vec![];
+        self.edit_group(keys, cx, |s| marked.extend(mark_all(s, read)));
+        let how = if read { "read" } else { "unread" };
+        let text = if marked.is_empty() { format!("Nothing to mark as {how}.") } else { format!("Marked {} as {how}.", series_count(marked.len())) };
+        self.show_group_note(text, marked, cx);
+    }
+
+    pub fn show_group_note(&mut self, text: String, marked: Vec<Marked>, cx: &mut Context<Self>) {
+        self.dismiss_group_note(cx);
+        self.library_undo.clear();
+        self.group_note = Some(GroupNote { text, marked });
+        let stamp = Instant::now();
+        self.group_note_at = stamp;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UNDO_FOR).await;
+            let _ = this.update(cx, |s, cx| {
+                if s.group_note_at == stamp {
+                    s.dismiss_group_note(cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn undo_group(&mut self, cx: &mut Context<Self>) {
+        let Some(note) = self.group_note.take() else { return };
+        self.edit_series(cx, |series| {
+            for m in note.marked {
+                if let Some(ix) = find_series(series, &m.source, &m.url) {
+                    m.restore(&mut series[ix]);
+                }
+            }
+        });
+    }
+
+    /// Trackers never go back, so they wait for Undo to go.
+    pub fn dismiss_group_note(&mut self, cx: &mut Context<Self>) {
+        let Some(note) = self.group_note.take() else { return };
+        for m in note.marked {
+            if let Some(ix) = find_series(&self.data.series, &m.source, &m.url) {
+                self.advance_tracks(ix, m.read_number, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn remove_from_library(&mut self, keys: &[(String, String)], cx: &mut Context<Self>) {
+        let now = now_ms();
+        let mut removed = vec![];
+        self.edit_group(keys, cx, |s| {
+            if s.in_library {
+                removed.push(s.clone());
+                s.in_library = false;
+                s.added_at = now;
+            }
+        });
+        if removed.is_empty() {
+            return;
+        }
+        self.dismiss_group_note(cx);
+        self.library_undo.extend(removed);
         let stamp = Instant::now();
         self.library_undo_at = stamp;
         cx.spawn(async move |this, cx| {
@@ -1874,6 +1950,57 @@ pub(crate) fn clear_all_progress(series: &mut [Series], at: i64) -> Vec<HistoryE
         .iter_mut()
         .filter_map(|s| take_history_entry(s, at))
         .collect()
+}
+
+/// A message about several series. Marks can be undone.
+pub struct GroupNote {
+    pub text: String,
+    pub marked: Vec<Marked>,
+}
+
+/// How a series was before all its chapters were marked.
+pub struct Marked {
+    source: String,
+    url: String,
+    read_number: f32,
+    chapters: Vec<String>,
+    marks: std::collections::BTreeMap<String, bool>,
+    chapter_progress: std::collections::BTreeMap<String, ChapterProgress>,
+}
+
+impl Marked {
+    fn restore(mut self, s: &mut Series) {
+        for url in self.chapters {
+            match self.marks.remove(&url) {
+                Some(read) => _ = s.marks.insert(url.clone(), read),
+                None => _ = s.marks.remove(&url),
+            }
+            if let Some(p) = self.chapter_progress.remove(&url) {
+                s.chapter_progress.entry(url).or_insert(p);
+            }
+        }
+    }
+}
+
+fn mark_all(s: &mut Series, read: bool) -> Option<Marked> {
+    let chapters: Vec<String> = s.visible().iter().map(chapter_url).filter(|u| !u.is_empty()).map(String::from).collect();
+    if chapters.iter().all(|u| s.marks.get(u) == Some(&read) && !s.chapter_progress.contains_key(u)) {
+        return None;
+    }
+    let old = Marked {
+        source: s.source.clone(),
+        url: s.url().to_string(),
+        read_number: s.read_number(),
+        marks: s.marks.clone(),
+        chapter_progress: s.chapter_progress.clone(),
+        chapters,
+    };
+    s.mark(&old.chapters, read);
+    Some(old)
+}
+
+pub fn series_count(n: usize) -> String {
+    if n == 1 { "1 series".into() } else { format!("{n} series") }
 }
 
 pub(crate) fn restore_removed(series: &mut Vec<Series>, removed: Vec<Series>) {
@@ -2873,6 +3000,28 @@ fn undoing_a_removal_brings_the_series_back_and_resends_it() {
     let mut dropped = vec![];
     restore_removed(&mut dropped, vec![old]);
     assert!(dropped[0].in_library && crate::sync::unsent(&dropped[0]));
+}
+
+#[cfg(test)]
+#[test]
+fn undoing_a_group_mark_brings_back_what_was_read() {
+    let chapter = |n: i64| serde_json::json!({ "url": format!("/c{n}"), "name": format!("Chapter {n}"), "chapterNumber": n });
+    let mut s = Series::new("1".into(), "S".into(), serde_json::json!({ "url": "/m" }));
+    s.chapters = Arc::new(vec![chapter(3), chapter(2), chapter(1)]);
+    s.scanlators_chosen = true;
+    s.mark(&["/c1".into()], true);
+    s.set_progress(Progress { chapter_url: "/c2".into(), chapter_name: "Chapter 2".into(), page: 4, pages: 10, at: 5 });
+    let (marks, pages) = (s.marks.clone(), s.chapter_progress.clone());
+
+    let old = mark_all(&mut s, true).unwrap();
+    assert!(s.stats().caught_up && old.read_number < s.read_number());
+    // Nothing left to mark, so nothing to undo
+    assert!(mark_all(&mut s, true).is_none());
+    old.restore(&mut s);
+    assert_eq!((&s.marks, s.chapter_progress == pages), (&marks, true));
+
+    mark_all(&mut s, false).unwrap().restore(&mut s);
+    assert_eq!(s.marks, marks);
 }
 
 #[cfg(test)]

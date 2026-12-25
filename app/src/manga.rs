@@ -341,7 +341,7 @@ impl MangaView {
         if self.store.read(cx).get(&self.source.id, self.url()).is_some_and(|s| s.in_library) {
             self.save(cx, |_| {});
             let url = self.url().to_string();
-            return self.store.update(cx, |store, cx| store.remove_from_library(&source.id, &url, cx));
+            return self.store.update(cx, |store, cx| store.remove_from_library(&[(source.id.clone(), url)], cx));
         }
         self.store.update(cx, |store, cx| store.update(&source.id, &source.name, &manga, cx, |s| s.in_library = true));
         self.save(cx, |s| {
