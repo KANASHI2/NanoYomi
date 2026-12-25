@@ -6,7 +6,6 @@ mod catalog;
 mod challenge;
 mod cache_db;
 mod covers;
-mod dial;
 mod downloads;
 mod ext_settings;
 mod extensions;
@@ -108,7 +107,8 @@ pub fn content_width(window: &Window) -> f32 {
 
 struct Assets;
 
-const ICONS: [(&str, &[u8]); 35] = [
+const ICONS: [(&str, &[u8]); 36] = [
+    ("icons/arrow-down.svg", include_bytes!("../assets/icons/arrow-down.svg")),
     ("icons/grid.svg", include_bytes!("../assets/icons/grid.svg")),
     ("icons/rows.svg", include_bytes!("../assets/icons/rows.svg")),
     ("icons/archive.svg", include_bytes!("../assets/icons/archive.svg")),
@@ -713,6 +713,7 @@ impl Root {
         self.library.update(cx, |l, cx| {
             l.updates_page = tab == Tab::Updates;
             l.stop_picking(cx);
+            l.close_menu(window, cx);
             // Recount on coming back, in case files changed outside Nano
             l.on_disk.clear();
             cx.notify();
@@ -910,10 +911,8 @@ impl Root {
         let sidebar = self.sidebar(cx).into_any_element();
         let room = px(content_width(window));
         flow::set_room(room);
-        let library = self.library.clone();
         root.track_focus(&self.focus)
-            // The dial counts notches, so it gets them whole
-            .child(glide::catcher(move |cx| library.read(cx).dial_open(cx)))
+            .child(glide::catcher())
             .on_action(cx.listener(|this, _: &ShowLibrary, window, cx| this.show(Tab::Library, window, cx)))
             .on_action(cx.listener(|this, _: &ShowBrowse, window, cx| this.show(Tab::Browse, window, cx)))
             .on_action(cx.listener(|this, _: &ShowExtensions, window, cx| this.show(Tab::Extensions, window, cx)))
@@ -940,7 +939,7 @@ impl Root {
                     if !manga.update(cx, |m, cx| m.close_overlay(cx)) {
                         this.close_manga(cx);
                     }
-                } else if this.library.update(cx, |l, cx| l.escape(cx)) {
+                } else if this.library.update(cx, |l, cx| l.escape(window, cx)) {
                     cx.stop_propagation();
                 } else if !cfg!(target_os = "macos") && window.is_fullscreen() && !this.checking(cx) {
                     // macOS does this by itself

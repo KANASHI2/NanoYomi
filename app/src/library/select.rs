@@ -7,7 +7,7 @@ use crate::theme::{alpha, rgb};
 use crate::{ACCENT, BODY, FAINT, HOVER, LINE, MUTED, SURFACE, TEXT, u};
 use gpui::{
     AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, div, prelude::FluentBuilder, px,
+    Styled, Window, div, prelude::FluentBuilder, px,
 };
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -95,12 +95,26 @@ fn button(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
         .child(label.into())
 }
 
-fn row(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
+pub(super) fn row(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
     div().id(id).px(u(12.)).py(u(7.)).flex().items_center().gap(u(10.)).rounded(u(6.)).text_size(u(13.)).cursor_pointer().hover(|s| s.bg(rgb(HOVER)))
 }
 
-fn note(text: String) -> Div {
+pub(super) fn note(text: String) -> Div {
     div().flex_none().font_family(crate::fonts::mono()).text_size(u(12.)).text_color(rgb(FAINT)).child(text)
+}
+
+pub(super) fn checkbox(on: bool, some: bool) -> Div {
+    div()
+        .flex_none()
+        .size(u(16.))
+        .rounded(u(4.))
+        .border_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_color(rgb(if on { ACCENT } else if some { MUTED } else { LINE }))
+        .when(on, |d| d.bg(rgb(ACCENT)).child(crate::check(12., crate::theme::ON_ACCENT)))
+        .when(some, |d| d.child(div().w(u(8.)).h(px(2.)).bg(rgb(TEXT))))
 }
 
 fn up() -> impl IntoElement {
@@ -151,8 +165,12 @@ impl Library {
         cx.notify();
     }
 
-    /// Closes the bar's menu, then the bar.
-    pub fn escape(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Closes an open menu, then the bar.
+    pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.menu.is_some() {
+            self.close_menu(window, cx);
+            return true;
+        }
         if !self.picks.on {
             return false;
         }
@@ -298,19 +316,8 @@ impl Library {
             .into_iter()
             .map(|(id, name, have, all)| {
                 let some = have > 0 && !all;
-                let mark = div()
-                    .flex_none()
-                    .size(u(16.))
-                    .rounded(u(4.))
-                    .border_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .border_color(rgb(if all { ACCENT } else if some { MUTED } else { LINE }))
-                    .when(all, |d| d.bg(rgb(ACCENT)).child(crate::check(12., crate::theme::ON_ACCENT)))
-                    .when(some, |d| d.child(div().w(u(8.)).h(px(2.)).bg(rgb(TEXT))));
                 row(("bar-category", id as usize))
-                    .child(mark)
+                    .child(checkbox(all, some))
                     .child(div().flex_1().min_w_0().truncate().child(name))
                     .when(some, |d| d.child(note(format!("{have} of {}", picked.len()))))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_category(id, !all, cx)))

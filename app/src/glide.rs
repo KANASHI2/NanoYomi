@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::time::Instant;
 
-use gpui::{App, IntoElement, Modifiers, MouseDownEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, Styled, Window, canvas, point, px};
+use gpui::{IntoElement, Modifiers, MouseDownEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, Styled, Window, canvas, point, px};
 
 /// Seconds to cover about two thirds of what's left
 const SETTLE: f32 = 0.07;
@@ -47,8 +47,8 @@ pub(crate) fn stop() {
     GLIDE.with_borrow_mut(|g| g.left = Point::default());
 }
 
-/// Catches the wheel first, unless `skip`
-pub(crate) fn catcher(skip: impl Fn(&App) -> bool + 'static) -> impl IntoElement {
+/// Catches the wheel first
+pub(crate) fn catcher() -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |_, _, window, _| {
@@ -60,7 +60,7 @@ pub(crate) fn catcher(skip: impl Fn(&App) -> bool + 'static) -> impl IntoElement
                 }
             });
             window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
-                if !phase.capture() || ev.delta.precise() || skip(cx) {
+                if !phase.capture() || ev.delta.precise() {
                     return;
                 }
                 cx.stop_propagation();
