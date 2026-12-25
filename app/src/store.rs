@@ -76,6 +76,9 @@ pub struct Series {
     /// Set by zooming in the reader, over the default
     #[serde(default)]
     pub reader_zoom: Option<f32>,
+    /// Always or never download new chapters
+    #[serde(default)]
+    pub auto_download: Option<bool>,
 }
 
 /// A series on a tracker. Mihon's BackupTracking fields, so sync carries them unchanged.
@@ -174,6 +177,7 @@ impl Series {
             history_cleared_at: 0,
             chapter_progress: Default::default(),
             reader_zoom: None,
+            auto_download: None,
         }
     }
 
@@ -540,6 +544,7 @@ fn join(s: &mut Series, other: &Series, new: &[Value]) {
         }
     }
     s.reader_zoom = s.reader_zoom.or(other.reader_zoom);
+    s.auto_download = s.auto_download.or(other.auto_download);
     if other.in_library && !s.in_library {
         (s.in_library, s.added_at) = (true, other.added_at);
     }
@@ -815,7 +820,12 @@ impl Prefs {
 
     /// Whether a series' new chapters download by themselves
     pub fn downloads(&self, s: &Series) -> bool {
-        let categories: &[i64] = if s.categories.is_empty() { &[NO_CATEGORY] } else { &s.categories };
+        s.auto_download.unwrap_or_else(|| self.auto_downloads(&s.categories))
+    }
+
+    /// The same, before the series' own choice
+    pub fn auto_downloads(&self, categories: &[i64]) -> bool {
+        let categories = if categories.is_empty() { &[NO_CATEGORY] } else { categories };
         self.auto_download && (!self.auto_by_category || categories.iter().any(|c| self.auto_categories.contains(c)))
     }
 }
@@ -1165,6 +1175,15 @@ impl Store {
     pub fn set_reader_zoom(&mut self, source: &str, url: &str, zoom: Option<f32>, cx: &mut Context<Self>) {
         if let Some(ix) = find_series(&self.data.series, source, url) {
             self.data.series[ix].reader_zoom = zoom;
+            self.save_soon(cx);
+            cx.notify();
+        }
+    }
+
+    /// None goes back to following Settings.
+    pub fn set_auto_download(&mut self, source: &str, url: &str, choice: Option<bool>, cx: &mut Context<Self>) {
+        if let Some(ix) = find_series(&self.data.series, source, url) {
+            self.data.series[ix].auto_download = choice;
             self.save_soon(cx);
             cx.notify();
         }
@@ -2151,6 +2170,7 @@ mod tests {
     fn a_renamed_series_stays_one_entry() {
         let mut series = renamed_pair();
         series[1].reader_zoom = Some(1.5);
+        series[1].auto_download = Some(false);
         assert!(follow_rename(&mut series, "1", "/x1-old", Some("/x1-new"), &listed("new", 6)));
         series.retain(Series::kept);
         assert_eq!(series.len(), 1, "the split entry is joined");
@@ -2161,6 +2181,7 @@ mod tests {
         assert_eq!(s.progress.as_ref().map(|p| p.chapter_url.as_str()), Some("title/x1-new/50-chapter-5"));
         assert_eq!(s.chapter_progress["title/x1-new/40-chapter-4"].page, 2);
         assert_eq!(s.reader_zoom, Some(1.5));
+        assert_eq!(s.auto_download, Some(false));
         assert!(s.chapters.iter().all(|c| chapter_url(c).starts_with("title/x1-new/")), "known chapters aren't new again");
         assert_eq!(find_series(&series, "1", "/x1-new"), Some(0));
         assert_eq!(find_series(&series, "2", "/x1-new"), None);
@@ -2347,12 +2368,16 @@ mod tests {
         assert!(!p.downloads(&s), "none chosen yet");
         p.auto_categories = vec![3];
         assert!(p.downloads(&s), "one chosen category is enough");
-        s.categories.clear();
+        s.auto_download = Some(false);
+        assert!(!p.downloads(&s), "never wins");
+        s = Series { auto_download: None, categories: vec![], ..s };
         assert!(!p.downloads(&s));
         p.auto_categories.push(NO_CATEGORY);
         assert!(p.downloads(&s));
         p.auto_download = false;
         assert!(!p.downloads(&s));
+        s.auto_download = Some(true);
+        assert!(p.downloads(&s), "always wins");
     }
 
     #[test]

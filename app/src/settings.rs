@@ -246,7 +246,7 @@ impl Settings {
         };
         let mut rows = vec![row(
             "Download new chapters",
-            "New chapters download as soon as a check finds them.",
+            "New chapters download as soon as a check finds them. Set Always or Never for one series from its download button.",
             div().child(mode("auto-off", "Off", (false, false))).child(mode("auto-all", "All series", (true, false))).child(mode("auto-category", "By category", (true, true))),
         )];
         if now.1 {
@@ -266,8 +266,9 @@ impl Settings {
         }
         let chosen: Vec<_> = library.iter().filter(|s| prefs.downloads(s)).collect();
         if !library.is_empty() && (now.0 || !chosen.is_empty()) {
+            let own = |choice: bool| library.iter().filter(|s| s.auto_download == Some(choice)).count();
             let paused = chosen.iter().filter(|s| prefs.pauses(s)).count();
-            rows.push(div().w_full().py(u(12.)).text_size(u(13.)).text_color(rgb(crate::BODY)).child(downloads_line(library.len(), chosen.len(), paused)));
+            rows.push(div().w_full().py(u(12.)).text_size(u(13.)).text_color(rgb(crate::BODY)).child(downloads_line(library.len(), chosen.len(), own(true), own(false), paused)));
         }
         rows
     }
@@ -1408,12 +1409,19 @@ fn chip_block(title: &'static str, note: &'static str, chips: Vec<Stateful<gpui:
         .child(div().flex().flex_wrap().gap(u(8.)).children(chips))
 }
 
-/// How many series download new chapters
-fn downloads_line(total: usize, on: usize, paused: usize) -> String {
+/// How many series download new chapters, and why
+fn downloads_line(total: usize, on: usize, always: usize, never: usize, paused: usize) -> String {
+    let are = |n: usize| if n == 1 { "is" } else { "are" };
     let mut line = match on {
         n if n == total => format!("All {total} series download new chapters."),
         n => format!("{n} of {total} series download new chapters."),
     };
+    match (always, never) {
+        (0, 0) => {}
+        (a, 0) => line += &format!(" {a} {} set to Always.", are(a)),
+        (0, n) => line += &format!(" {n} {} set to Never.", are(n)),
+        (a, n) => line += &format!(" {a} {} set to Always and {n} to Never.", are(a)),
+    }
     match paused {
         0 => {}
         1 => line += " 1 is paused, so checks don’t look at it.",
@@ -1671,7 +1679,8 @@ fn checkbox(id: impl Into<gpui::ElementId>, title: impl Into<gpui::SharedString>
 
 #[cfg(test)]
 #[test]
-fn the_downloads_line_counts_paused_series() {
-    assert_eq!(downloads_line(9, 9, 0), "All 9 series download new chapters.");
-    assert_eq!(downloads_line(9, 1, 1), "1 of 9 series download new chapters. 1 is paused, so checks don’t look at it.");
+fn the_downloads_line_counts_every_exception() {
+    assert_eq!(downloads_line(9, 9, 0, 0, 0), "All 9 series download new chapters.");
+    assert_eq!(downloads_line(9, 5, 2, 1, 0), "5 of 9 series download new chapters. 2 are set to Always and 1 to Never.");
+    assert_eq!(downloads_line(9, 1, 1, 0, 1), "1 of 9 series download new chapters. 1 is set to Always. 1 is paused, so checks don’t look at it.");
 }

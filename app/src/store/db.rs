@@ -83,6 +83,7 @@ const MIGRATIONS: &[&str] = &[
     ",
     "ALTER TABLE categories ADD COLUMN modified INTEGER NOT NULL DEFAULT 0;",
     "ALTER TABLE series ADD COLUMN reader_zoom REAL;",
+    "ALTER TABLE series ADD COLUMN auto_download INTEGER;",
 ];
 
 const SCHEMA: &str = "
@@ -95,7 +96,7 @@ CREATE TABLE IF NOT EXISTS trackers (tracker INTEGER PRIMARY KEY, access TEXT NO
 CREATE TABLE IF NOT EXISTS series (
     key TEXT PRIMARY KEY, pos INTEGER NOT NULL, source TEXT NOT NULL, source_name TEXT NOT NULL, manga TEXT NOT NULL,
     in_library INTEGER NOT NULL, added_at INTEGER NOT NULL, scanlators_chosen INTEGER NOT NULL, independent_chapters INTEGER NOT NULL,
-    history_cleared_at INTEGER NOT NULL, read_url TEXT, read_name TEXT, read_page INTEGER, read_pages INTEGER, read_at INTEGER, reader_zoom REAL);
+    history_cleared_at INTEGER NOT NULL, read_url TEXT, read_name TEXT, read_page INTEGER, read_pages INTEGER, read_at INTEGER, reader_zoom REAL, auto_download INTEGER);
 CREATE INDEX IF NOT EXISTS series_pos ON series(pos);
 CREATE TABLE IF NOT EXISTS chapters (key TEXT PRIMARY KEY REFERENCES series(key) ON DELETE CASCADE, list TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS hidden_scanlators (key TEXT NOT NULL REFERENCES series(key) ON DELETE CASCADE, pos INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (key, pos)) WITHOUT ROWID;
@@ -467,11 +468,11 @@ fn body(s: &mut Series) -> Res<String> {
 fn write_series(tx: &Transaction, key: &str, pos: usize, s: &Series) -> Res<()> {
     let read = s.progress.as_ref();
     tx.prepare_cached(
-        "INSERT INTO series(key, pos, source, source_name, manga, in_library, added_at, scanlators_chosen, independent_chapters, history_cleared_at, read_url, read_name, read_page, read_pages, read_at, reader_zoom)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+        "INSERT INTO series(key, pos, source, source_name, manga, in_library, added_at, scanlators_chosen, independent_chapters, history_cleared_at, read_url, read_name, read_page, read_pages, read_at, reader_zoom, auto_download)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
          ON CONFLICT(key) DO UPDATE SET pos = excluded.pos, source = excluded.source, source_name = excluded.source_name, manga = excluded.manga, in_library = excluded.in_library,
             added_at = excluded.added_at, scanlators_chosen = excluded.scanlators_chosen, independent_chapters = excluded.independent_chapters, history_cleared_at = excluded.history_cleared_at,
-            read_url = excluded.read_url, read_name = excluded.read_name, read_page = excluded.read_page, read_pages = excluded.read_pages, read_at = excluded.read_at, reader_zoom = excluded.reader_zoom",
+            read_url = excluded.read_url, read_name = excluded.read_name, read_page = excluded.read_page, read_pages = excluded.read_pages, read_at = excluded.read_at, reader_zoom = excluded.reader_zoom, auto_download = excluded.auto_download",
     )?
     .execute(params![
         key,
@@ -490,6 +491,7 @@ fn write_series(tx: &Transaction, key: &str, pos: usize, s: &Series) -> Res<()> 
         read.map(|p| p.pages as i64),
         read.map(|p| p.at),
         s.reader_zoom,
+        s.auto_download,
     ])?;
     for table in ["hidden_scanlators", "sent", "marks", "bookmarks", "chapter_progress", "series_categories", "sent_category_orders", "tracks"] {
         tx.prepare_cached(&format!("DELETE FROM {table} WHERE key = ?1"))?.execute([key])?;
@@ -682,7 +684,7 @@ impl Db {
         {
             let mut stmt = conn.prepare(
                 "SELECT s.key, s.source, s.source_name, s.manga, s.in_library, s.added_at, s.scanlators_chosen, s.independent_chapters, s.history_cleared_at,
-                        s.read_url, s.read_name, s.read_page, s.read_pages, s.read_at, c.list, s.reader_zoom
+                        s.read_url, s.read_name, s.read_page, s.read_pages, s.read_at, c.list, s.reader_zoom, s.auto_download
                  FROM series s LEFT JOIN chapters c ON c.key = s.key ORDER BY s.pos",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -693,6 +695,7 @@ impl Db {
                 s.independent_chapters = r.get(7)?;
                 s.history_cleared_at = r.get(8)?;
                 s.reader_zoom = r.get(15)?;
+                s.auto_download = r.get(16)?;
                 if let Some(chapter_url) = r.get::<_, Option<String>>(9)? {
                     s.progress = Some(Progress { chapter_url, chapter_name: r.get(10)?, page: r.get::<_, i64>(11)? as usize, pages: r.get::<_, i64>(12)? as usize, at: r.get(13)? });
                 }
@@ -958,6 +961,7 @@ mod tests {
             history_cleared_at: 13,
             chapter_progress: [("/full/c1".to_string(), ChapterProgress { page: 4, pages: 20 })].into(),
             reader_zoom: Some(1.75),
+            auto_download: Some(false),
         };
         Data {
             series: vec![series],
@@ -1162,6 +1166,7 @@ mod tests {
         }
         let s = &mut expected.series[0];
         s.reader_zoom = None;
+        s.auto_download = None;
         s.chapter_progress.clear();
         if let Some(p) = &s.progress {
             s.chapter_progress.insert(p.chapter_url.clone(), ChapterProgress { page: p.page, pages: p.pages });
