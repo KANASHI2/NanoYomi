@@ -19,6 +19,10 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use std::sync::Arc;
 
+mod select;
+
+pub use select::bar_room;
+
 const PAD: f32 = 40.;
 const GAP: f32 = 20.;
 /// How many recent chapters the Updates page lists.
@@ -48,6 +52,8 @@ enum Item {
     Day(usize),
     /// A row of drops from one day, as a range into `drops`.
     Drops(usize, usize),
+    /// Room to scroll the last row above the selection bar
+    Foot,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -209,6 +215,7 @@ pub struct Library {
     disk_seen: u64,
     built_view: Option<(Option<i64>, Filter, Sort, bool)>,
     fresh_total: usize,
+    picks: select::Picks,
     _subs: Vec<Subscription>,
 }
 
@@ -406,6 +413,7 @@ impl Library {
             disk_seen: 0,
             built_view: None,
             fresh_total: 0,
+            picks: Default::default(),
             _subs: subs,
         }
     }
@@ -567,6 +575,16 @@ impl Library {
         crate::menu::show(source, s.manga.clone(), None, at, cx);
     }
 
+    /// Opens a series, or picks it while selecting
+    fn click(&mut self, ix: usize, ev: &ClickEvent, cx: &mut Context<Self>) {
+        let keys = ev.modifiers();
+        if self.picks.on || keys.shift || keys.secondary(cx) {
+            self.pick(ix, keys.shift, cx);
+        } else {
+            self.open(ix, cx);
+        }
+    }
+
     fn cover_of(&mut self, ix: usize, cx: &mut Context<Self>) -> Option<Arc<gpui::RenderImage>> {
         let s = &self.series[ix];
         let source = self.registry.read(cx).source(&s.source);
@@ -626,6 +644,7 @@ impl Library {
                 let cards: Vec<AnyElement> = (start..end).map(|i| { let card = div().w(u(w)).child(self.drop_card(i, cx)); self.drop_flow.card(i, slot, card).into_any_element() }).collect();
                 div().w_full().px(u(PAD)).pb(u(12.)).flex().gap(u(12.)).children(cards).into_any_element()
             }
+            Some(Item::Foot) => div().h(u(bar_room())).into_any_element(),
             None => div().into_any_element(),
         }
     }
@@ -763,7 +782,7 @@ impl Library {
             })
             .collect();
 
-        let undo_count = self.undo_count;
+        let (undo_count, picking) = (self.undo_count, self.picks.on);
 
         div()
             .w_full()
@@ -773,11 +792,12 @@ impl Library {
             .flex_col()
             .gap(u(14.))
             .when(!cards.is_empty(), |d| {
-                d.child(Self::section_title("CONTINUE READING"))
+                d.child(div().when(picking, |d| d.opacity(0.4)).child(Self::section_title("CONTINUE READING")))
                     .child(
                         div()
                             .w_full()
                             .relative()
+                            .when(picking, |d| d.opacity(0.4))
                             .flex()
                             .flex_row()
                             .group("continue-reading")
@@ -817,6 +837,8 @@ impl Library {
                                     }),
                                 )
                             )
+                            // Not part of a selection, so it can't be clicked
+                            .when(picking, |d| d.child(div().absolute().inset_0().block_mouse_except_scroll()))
                         )
             })
             .when(undo_count > 0, |d| {
@@ -858,7 +880,7 @@ impl Library {
                 cx.notify();
             })))
             .child(
-                self.flow.piece(crate::flow::PIECE, div().ml_auto().flex().flex_wrap().gap(u(10.)).child(div().flex().gap(u(6.)).child(sort.0).child(sort.1)).child(self.layout_switch.render("layout", cx.listener(|this, i: &usize, _, cx| {
+                self.flow.piece(crate::flow::PIECE, div().ml_auto().flex().flex_wrap().gap(u(10.)).child(div().flex().gap(u(6.)).child(sort.0).child(sort.1)).child(self.select_button(cx)).child(self.layout_switch.render("layout", cx.listener(|this, i: &usize, _, cx| {
                     this.layout_switch.pick(*i);
                     this.as_list = *i == 1;
                     this.relayout = true;
@@ -985,6 +1007,7 @@ impl Library {
         let chapter = s.progress.as_ref().map_or_else(|| format!("{} chapters", s.chapters.len()), |p| p.chapter_name.clone());
         let when = s.progress.as_ref().map_or(String::new(), |p| ago(p.at, now_ms()));
         let (count, word) = self.count_of(i);
+        let picked = self.is_picked(i);
         let row = div()
             .id(("line", i))
             .px(u(6.))
@@ -996,6 +1019,8 @@ impl Library {
             .border_color(rgb(RULE))
             .cursor_pointer()
             .hover(|d| d.bg(rgb(crate::theme::ROW)))
+            .when(picked, |d| d.bg(rgb(crate::theme::ROW)))
+            .children(self.picks.on.then(|| select::circle(picked, false)))
             .child(div().flex_none().child(cover(image, "", 40., 56., 0)))
             .child(
                 div()
@@ -1022,7 +1047,7 @@ impl Library {
                     .map(|d| if count > 0 { d.child(format!("{count} {word}")) } else { d.child(crate::check(16., ACCENT_TEXT)) }),
             )
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.menu(i, ev.position, cx)))
-            .on_click(cx.listener(move |this, _, _, cx| this.open(i, cx)));
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.click(i, ev, cx)));
         div().w_full().px(u(PAD)).child(row).into_any_element()
     }
 
@@ -1056,8 +1081,10 @@ impl Library {
         let title = s.title().to_string();
         let label = cover_label(&st, s.manga["status"].as_i64());
         let p = self.store.read(cx).prefs();
-        let (dim, badge) = (st.caught_up && !p.hide_cover_dim, if p.hide_cover_count { 0 } else { count });
-        let shown = label.filter(|_| !p.hide_cover_labels);
+        let (picking, picked) = (self.picks.on, self.is_picked(i));
+        let (dim, badge) = (st.caught_up && !p.hide_cover_dim && !picked, if p.hide_cover_count { 0 } else { count });
+        // The circle takes the label's corner
+        let shown = label.filter(|_| !p.hide_cover_labels && !picking);
         let sub = match count {
             _ if st.caught_up => format!("{} · {}", label.unwrap_or_default(), s.source_name),
             0 => s.source_name.clone(),
@@ -1070,11 +1097,17 @@ impl Library {
             .flex_col()
             .gap_2()
             .cursor_pointer()
-            .child(card_cover(cover_with_downloads(image, &title, self.drawn_w, self.drawn_w * CARD_H / CARD_W, badge, on_disk), &st, shown, dim))
+            .child(
+                div()
+                    .relative()
+                    .child(card_cover(cover_with_downloads(image, &title, self.drawn_w, self.drawn_w * CARD_H / CARD_W, badge, on_disk), &st, shown, dim))
+                    .when(picked, |d| d.child(div().absolute().top(u(-4.)).bottom(u(-4.)).left(u(-4.)).right(u(-4.)).rounded(u(8.)).border_2().border_color(rgb(ACCENT))))
+                    .when(picking, |d| d.child(select::circle(picked, true).absolute().top(u(8.)).left(u(8.)))),
+            )
             .child(div().text_size(u(13.5)).font_weight(FontWeight::MEDIUM).truncate().child(title))
             .child(div().mt(u(-5.)).text_size(u(12.)).text_color(rgb(FAINT)).truncate().child(sub))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.menu(i, ev.position, cx)))
-            .on_click(cx.listener(move |this, _, _, cx| this.open(i, cx)))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.click(i, ev, cx)))
             .into_any_element()
     }
 
@@ -1361,6 +1394,7 @@ impl Render for Library {
                 }
             }
             self.shown = shown;
+            self.keep_shown_picks();
             self.built_view = Some(view_key);
         }
 
@@ -1403,6 +1437,9 @@ impl Render for Library {
                     items.extend((0..self.shown.len()).map(Item::Line));
                 } else {
                     items.extend((0..self.shown.len().div_ceil(self.cols)).map(Item::Row));
+                }
+                if self.picks.on {
+                    items.push(Item::Foot);
                 }
             }
         }
@@ -1490,12 +1527,13 @@ impl Render for Library {
             let cards = before.into_iter().map(|i| (i, self.card(self.shown[i], cx))).collect();
             self.flow.leaving(cards).map(IntoElement::into_any_element)
         };
+        let bar = self.bar(cx);
         let this = cx.entity();
         div().size_full().pb(u(24.)).child(
             div().relative().h_full().w(px(width) + crate::flow::spill()).child(list(self.list.clone(), move |ix, _window, cx| {
                 let item = this.update(cx, |this, cx| this.item(ix, cx));
                 div().w(px(width)).child(item).into_any_element()
-            }).size_full()).children(leaving),
+            }).size_full()).children(leaving).children(bar),
         ).child(crate::scrollbar((self.list.clone(), tall)))
     }
 }

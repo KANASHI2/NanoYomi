@@ -198,8 +198,8 @@ impl SeriesMenu {
             (_, [one]) => (format!("Removed {} from library.", one.title()), true),
             (_, many) => (format!("Removed {} series from library.", many.len()), true),
         };
-        // Stays clear of the update notice in the same corner
-        let bottom = if crate::update::pending(store).is_some() { 76. } else { 24. };
+        // Stays clear of the update notice and the selection bar
+        let bottom = crate::library::bar_room() + if crate::update::pending(store).is_some() { 76. } else { 24. };
         let (undo, dismiss) = (self.store.clone(), self.store.clone());
         Some(
             div()
