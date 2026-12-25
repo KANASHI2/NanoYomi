@@ -82,6 +82,7 @@ const MIGRATIONS: &[&str] = &[
     WHERE sc.kind != 0;
     ",
     "ALTER TABLE categories ADD COLUMN modified INTEGER NOT NULL DEFAULT 0;",
+    "ALTER TABLE series ADD COLUMN reader_zoom REAL;",
 ];
 
 const SCHEMA: &str = "
@@ -94,7 +95,7 @@ CREATE TABLE IF NOT EXISTS trackers (tracker INTEGER PRIMARY KEY, access TEXT NO
 CREATE TABLE IF NOT EXISTS series (
     key TEXT PRIMARY KEY, pos INTEGER NOT NULL, source TEXT NOT NULL, source_name TEXT NOT NULL, manga TEXT NOT NULL,
     in_library INTEGER NOT NULL, added_at INTEGER NOT NULL, scanlators_chosen INTEGER NOT NULL, independent_chapters INTEGER NOT NULL,
-    history_cleared_at INTEGER NOT NULL, read_url TEXT, read_name TEXT, read_page INTEGER, read_pages INTEGER, read_at INTEGER);
+    history_cleared_at INTEGER NOT NULL, read_url TEXT, read_name TEXT, read_page INTEGER, read_pages INTEGER, read_at INTEGER, reader_zoom REAL);
 CREATE INDEX IF NOT EXISTS series_pos ON series(pos);
 CREATE TABLE IF NOT EXISTS chapters (key TEXT PRIMARY KEY REFERENCES series(key) ON DELETE CASCADE, list TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS hidden_scanlators (key TEXT NOT NULL REFERENCES series(key) ON DELETE CASCADE, pos INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (key, pos)) WITHOUT ROWID;
@@ -196,6 +197,7 @@ fn format_name(f: Format) -> &'static str {
 fn settings(d: &Data) -> Settings {
     let (p, n, s) = (&d.prefs, &d.prefs.nsfw, &d.sync);
     let opt = |v: Option<u32>| v.map_or(Sql::Null, |v| int(v as i64));
+    let real = |v: Option<f32>| v.map_or(Sql::Null, |v| Sql::Real(v as f64));
     let mut out = Settings {
         scalars: vec![
             ("host_heap_mb", opt(p.host_heap_mb)),
@@ -204,6 +206,7 @@ fn settings(d: &Data) -> Settings {
             ("double_page", flag(p.double_page)),
             ("shift_pages", flag(p.shift_pages)),
             ("page_gap", int(p.page_gap as i64)),
+            ("reader_zoom", real(p.reader_zoom)),
             ("sidebar_collapsed", flag(p.sidebar_collapsed)),
             ("auto_download", flag(p.auto_download)),
             ("reader_fullscreen", flag(p.reader_fullscreen)),
@@ -235,7 +238,7 @@ fn settings(d: &Data) -> Settings {
             ("nsfw.downloaded", flag(n.downloaded)),
             ("nsfw.sources", flag(n.sources)),
             ("nsfw.extensions", flag(n.extensions)),
-            ("zoom", d.zoom.map_or(Sql::Null, |z| Sql::Real(z as f64))),
+            ("zoom", real(d.zoom)),
             ("solver_url", text(&d.solver_url)),
             ("page_cache_mb", opt(d.page_cache_mb)),
             ("categories_changed", flag(d.categories_changed)),
@@ -295,6 +298,11 @@ fn apply_settings(d: &mut Data, scalars: HashMap<String, Sql>, items: Vec<(Strin
         Some(Sql::Null) => None,
         _ => d,
     };
+    let real = |k: &str, d: Option<f32>| match scalars.get(k) {
+        Some(Sql::Real(v)) => Some(*v as f32),
+        Some(Sql::Null) => None,
+        _ => d,
+    };
     let txt = |k: &str, d: &str| match scalars.get(k) {
         Some(Sql::Text(v)) => v.clone(),
         _ => d.to_string(),
@@ -306,6 +314,7 @@ fn apply_settings(d: &mut Data, scalars: HashMap<String, Sql>, items: Vec<(Strin
     p.double_page = on("double_page", p.double_page);
     p.shift_pages = on("shift_pages", p.shift_pages);
     p.page_gap = num("page_gap", p.page_gap as i64).max(0) as u32;
+    p.reader_zoom = real("reader_zoom", p.reader_zoom);
     p.sidebar_collapsed = on("sidebar_collapsed", p.sidebar_collapsed);
     p.auto_download = on("auto_download", p.auto_download);
     p.reader_fullscreen = on("reader_fullscreen", p.reader_fullscreen);
@@ -342,11 +351,7 @@ fn apply_settings(d: &mut Data, scalars: HashMap<String, Sql>, items: Vec<(Strin
     n.downloaded = on("nsfw.downloaded", n.downloaded);
     n.sources = on("nsfw.sources", n.sources);
     n.extensions = on("nsfw.extensions", n.extensions);
-    d.zoom = match scalars.get("zoom") {
-        Some(Sql::Real(z)) => Some(*z as f32),
-        Some(Sql::Null) => None,
-        _ => d.zoom,
-    };
+    d.zoom = real("zoom", d.zoom);
     d.solver_url = txt("solver_url", &d.solver_url);
     d.page_cache_mb = opt("page_cache_mb", d.page_cache_mb);
     d.categories_changed = on("categories_changed", d.categories_changed);
@@ -439,11 +444,11 @@ fn body(s: &mut Series) -> Res<String> {
 fn write_series(tx: &Transaction, key: &str, pos: usize, s: &Series) -> Res<()> {
     let read = s.progress.as_ref();
     tx.prepare_cached(
-        "INSERT INTO series(key, pos, source, source_name, manga, in_library, added_at, scanlators_chosen, independent_chapters, history_cleared_at, read_url, read_name, read_page, read_pages, read_at)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+        "INSERT INTO series(key, pos, source, source_name, manga, in_library, added_at, scanlators_chosen, independent_chapters, history_cleared_at, read_url, read_name, read_page, read_pages, read_at, reader_zoom)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT(key) DO UPDATE SET pos = excluded.pos, source = excluded.source, source_name = excluded.source_name, manga = excluded.manga, in_library = excluded.in_library,
             added_at = excluded.added_at, scanlators_chosen = excluded.scanlators_chosen, independent_chapters = excluded.independent_chapters, history_cleared_at = excluded.history_cleared_at,
-            read_url = excluded.read_url, read_name = excluded.read_name, read_page = excluded.read_page, read_pages = excluded.read_pages, read_at = excluded.read_at",
+            read_url = excluded.read_url, read_name = excluded.read_name, read_page = excluded.read_page, read_pages = excluded.read_pages, read_at = excluded.read_at, reader_zoom = excluded.reader_zoom",
     )?
     .execute(params![
         key,
@@ -461,6 +466,7 @@ fn write_series(tx: &Transaction, key: &str, pos: usize, s: &Series) -> Res<()> 
         read.map(|p| p.page as i64),
         read.map(|p| p.pages as i64),
         read.map(|p| p.at),
+        s.reader_zoom,
     ])?;
     for table in ["hidden_scanlators", "sent", "marks", "bookmarks", "chapter_progress", "series_categories", "sent_category_orders", "tracks"] {
         tx.prepare_cached(&format!("DELETE FROM {table} WHERE key = ?1"))?.execute([key])?;
@@ -653,7 +659,7 @@ impl Db {
         {
             let mut stmt = conn.prepare(
                 "SELECT s.key, s.source, s.source_name, s.manga, s.in_library, s.added_at, s.scanlators_chosen, s.independent_chapters, s.history_cleared_at,
-                        s.read_url, s.read_name, s.read_page, s.read_pages, s.read_at, c.list
+                        s.read_url, s.read_name, s.read_page, s.read_pages, s.read_at, c.list, s.reader_zoom
                  FROM series s LEFT JOIN chapters c ON c.key = s.key ORDER BY s.pos",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -663,6 +669,7 @@ impl Db {
                 s.scanlators_chosen = r.get(6)?;
                 s.independent_chapters = r.get(7)?;
                 s.history_cleared_at = r.get(8)?;
+                s.reader_zoom = r.get(15)?;
                 if let Some(chapter_url) = r.get::<_, Option<String>>(9)? {
                     s.progress = Some(Progress { chapter_url, chapter_name: r.get(10)?, page: r.get::<_, i64>(11)? as usize, pages: r.get::<_, i64>(12)? as usize, at: r.get(13)? });
                 }
@@ -927,6 +934,7 @@ mod tests {
             independent_chapters: false,
             history_cleared_at: 13,
             chapter_progress: [("/full/c1".to_string(), ChapterProgress { page: 4, pages: 20 })].into(),
+            reader_zoom: Some(1.75),
         };
         Data {
             series: vec![series],
@@ -943,6 +951,7 @@ mod tests {
                 double_page: true,
                 shift_pages: true,
                 page_gap: 16,
+                reader_zoom: Some(1.5),
                 sidebar_collapsed: true,
                 auto_download: true,
                 fonts: [("ui".to_string(), "Inter".to_string())].into(),
@@ -1102,6 +1111,7 @@ mod tests {
         expected.prefs.double_page = false;
         expected.prefs.shift_pages = false;
         expected.prefs.page_gap = 0;
+        expected.prefs.reader_zoom = None;
         expected.prefs.hide_cover_hero = false;
         expected.prefs.start_on.clear();
         expected.prefs.theme.clear();
@@ -1116,6 +1126,7 @@ mod tests {
             l.score_format.clear();
         }
         let s = &mut expected.series[0];
+        s.reader_zoom = None;
         s.chapter_progress.clear();
         if let Some(p) = &s.progress {
             s.chapter_progress.insert(p.chapter_url.clone(), ChapterProgress { page: p.page, pages: p.pages });

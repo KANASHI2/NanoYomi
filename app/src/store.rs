@@ -73,6 +73,9 @@ pub struct Series {
     pub history_cleared_at: i64,
     #[serde(default)]
     pub chapter_progress: std::collections::BTreeMap<String, ChapterProgress>,
+    /// Set by zooming in the reader, over the default
+    #[serde(default)]
+    pub reader_zoom: Option<f32>,
 }
 
 /// A series on a tracker. Mihon's BackupTracking fields, so sync carries them unchanged.
@@ -170,6 +173,7 @@ impl Series {
             independent_chapters: true,
             history_cleared_at: 0,
             chapter_progress: Default::default(),
+            reader_zoom: None,
         }
     }
 
@@ -535,6 +539,7 @@ fn join(s: &mut Series, other: &Series, new: &[Value]) {
             s.categories.push(c);
         }
     }
+    s.reader_zoom = s.reader_zoom.or(other.reader_zoom);
     if other.in_library && !s.in_library {
         (s.in_library, s.added_at) = (true, other.added_at);
     }
@@ -699,6 +704,9 @@ pub struct Prefs {
     /// Space in px between side-by-side pages (double mode) and stacked pages (vertical mode).
     #[serde(default)]
     pub page_gap: u32,
+    /// Default page zoom, for series without their own
+    #[serde(default)]
+    pub reader_zoom: Option<f32>,
     #[serde(default)]
     pub sidebar_collapsed: bool,
     #[serde(default)]
@@ -1112,6 +1120,15 @@ impl Store {
 
     pub fn get(&self, source: &str, url: &str) -> Option<&Series> {
         find_series(&self.data.series, source, url).map(|ix| &self.data.series[ix])
+    }
+
+    /// None puts the series back on the default zoom.
+    pub fn set_reader_zoom(&mut self, source: &str, url: &str, zoom: Option<f32>, cx: &mut Context<Self>) {
+        if let Some(ix) = find_series(&self.data.series, source, url) {
+            self.data.series[ix].reader_zoom = zoom;
+            self.save_soon(cx);
+            cx.notify();
+        }
     }
 
     /// False when it isn't the same series.
@@ -1969,6 +1986,7 @@ mod tests {
     #[test]
     fn a_renamed_series_stays_one_entry() {
         let mut series = renamed_pair();
+        series[1].reader_zoom = Some(1.5);
         assert!(follow_rename(&mut series, "1", "/x1-old", Some("/x1-new"), &listed("new", 6)));
         series.retain(Series::kept);
         assert_eq!(series.len(), 1, "the split entry is joined");
@@ -1978,6 +1996,7 @@ mod tests {
         assert!(s.bookmarks.contains("title/x1-new/31-chapter-3"));
         assert_eq!(s.progress.as_ref().map(|p| p.chapter_url.as_str()), Some("title/x1-new/50-chapter-5"));
         assert_eq!(s.chapter_progress["title/x1-new/40-chapter-4"].page, 2);
+        assert_eq!(s.reader_zoom, Some(1.5));
         assert!(s.chapters.iter().all(|c| chapter_url(c).starts_with("title/x1-new/")), "known chapters aren't new again");
         assert_eq!(find_series(&series, "1", "/x1-new"), Some(0));
         assert_eq!(find_series(&series, "2", "/x1-new"), None);

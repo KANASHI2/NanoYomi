@@ -151,6 +151,7 @@ impl Migrate {
                         if with_categories {
                             s.categories = from.categories.clone();
                         }
+                        s.reader_zoom = from.reader_zoom.or(s.reader_zoom);
                         for track in &from.tracks {
                             s.tracks.retain(|t| t.tracker != track.tracker);
                             s.tracks.push(track.clone());
@@ -393,7 +394,7 @@ impl Render for Migrate {
 #[test]
 fn read_chapters_and_bookmarks_carry_over_by_number() {
     let chapter = |url: &str, n: f64| json!({ "url": url, "name": format!("Ch. {n}"), "chapterNumber": n });
-    let mut from = Series { source: "1".into(), source_name: "A".into(), manga: json!({}), in_library: true, added_at: 0, chapters: std::sync::Arc::new(vec![chapter("/a/3", 3.), chapter("/a/2", 2.), chapter("/a/1", 1.)]), progress: None, hidden_scanlators: vec![], scanlators_chosen: false, sync: None, sync1: None, marks: Default::default(), bookmarks: Default::default(), categories: vec![], tracks: vec![], independent_chapters: true, history_cleared_at: 0, chapter_progress: Default::default() };
+    let mut from = Series { source: "1".into(), source_name: "A".into(), manga: json!({}), in_library: true, added_at: 0, chapters: std::sync::Arc::new(vec![chapter("/a/3", 3.), chapter("/a/2", 2.), chapter("/a/1", 1.)]), progress: None, hidden_scanlators: vec![], scanlators_chosen: false, sync: None, sync1: None, marks: Default::default(), bookmarks: Default::default(), categories: vec![], tracks: vec![], independent_chapters: true, history_cleared_at: 0, chapter_progress: Default::default(), reader_zoom: None };
     from.mark(&["/a/2".into()], true);
     from.toggle_bookmark("/a/3");
     let new = [chapter("/b/3", 3.), chapter("/b/2", 2.), chapter("/b/1", 1.)];
