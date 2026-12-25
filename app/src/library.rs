@@ -355,7 +355,7 @@ impl Library {
         ];
         let as_list = std::env::var("NANO_LIBRARY").as_deref() == Ok("list");
         let filter_switch = Segmented::new(&["All", "New chapters", "Caught up"], 0);
-        let layout_switch = Segmented::new(&["Grid", "List"], usize::from(as_list));
+        let layout_switch = Segmented::icons(&["Grid", "List"], &["icons/grid.svg", "icons/rows.svg"], usize::from(as_list));
         Library {
             shelves: vec![],
             category: store.read(cx).prefs().start_on.parse().ok(),
