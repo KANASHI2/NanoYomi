@@ -1028,6 +1028,8 @@ impl Library {
 
     fn line(&mut self, row: usize, cx: &mut Context<Self>) -> AnyElement {
         let i = self.shown[row];
+        // Keeps the first cover as far down as in the grid
+        let above = if row == 0 { 16. } else { 0. };
         let image = self.cover_of(i, cx);
         let badge_on = self.store.read(cx).prefs().download_badge;
         let on_disk = self.downloads_of(i, cx);
@@ -1076,7 +1078,7 @@ impl Library {
             )
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.card_menu(i, ev.position, cx)))
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.click(i, ev, cx)));
-        div().w_full().px(u(PAD)).child(row).into_any_element()
+        div().w_full().px(u(PAD)).pt(u(above)).child(row).into_any_element()
     }
 
     /// The number a card shows follows the sort.
