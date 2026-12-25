@@ -250,6 +250,35 @@ impl Registry {
         self.sources.retain(|s| s.pkg != pkg);
         cx.notify();
     }
+    /// Installed extensions with a newer version in the index, and how many are updating.
+    pub fn updates(&self) -> (Vec<Ext>, usize) {
+        let Some(index) = self.index.as_deref() else {
+            return (vec![], 0);
+        };
+        let mut best: std::collections::HashMap<&str, &Ext> = std::collections::HashMap::new();
+        for e in index {
+            if !self.installed.contains(&e.pkg) {
+                continue;
+            }
+            let have = self.versions.get(&e.pkg).map_or(e.version.as_str(), |v| v.as_str());
+            if !e.is_update_over(have) {
+                continue;
+            }
+            let slot = best.entry(e.pkg.as_str()).or_insert(e);
+            if e.is_update_over(&slot.version) {
+                *slot = e;
+            }
+        }
+        let (mut todo, mut running) = (vec![], 0);
+        for (pkg, e) in best {
+            if self.busy.contains(pkg) {
+                running += 1;
+            } else {
+                todo.push(e.clone());
+            }
+        }
+        (todo, running)
+    }
 }
 
 /// The languages to switch on for a new multi-language extension, given the Extensions screen's filter.
