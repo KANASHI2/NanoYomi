@@ -78,6 +78,8 @@ struct Track {
     back: f32,
     /// The top page was entered from its end
     from_below: bool,
+    /// How far down the top page the slider landed, 0 to 1
+    landed: Option<f32>,
     /// Reading up, with one page filling the screen
     above: bool,
     /// The ratio each page was last laid out with
@@ -86,14 +88,17 @@ struct Track {
 
 impl Track {
     /// Turns only after `slack`, so a nudge back is ignored
-    fn follow(&mut self, top: usize, offset: f32, slack: f32, jumped: bool) {
+    fn follow(&mut self, top: usize, offset: f32, slack: f32) {
         let moved = match top.cmp(&self.top) {
             std::cmp::Ordering::Less => f32::NEG_INFINITY,
             std::cmp::Ordering::Equal => offset - self.offset,
             std::cmp::Ordering::Greater => f32::INFINITY,
         };
         if top != self.top {
-            self.from_below = top < self.top && !jumped;
+            self.from_below = top < self.top;
+            self.landed = None;
+        } else if let (Some(part), Some(laid)) = (&mut self.landed, self.laid.get(&top)) {
+            *part += moved / laid;
         }
         (self.top, self.offset) = (top, offset);
         if moved == 0. {
@@ -103,6 +108,14 @@ impl Track {
         if self.back > slack {
             (self.up, self.back) = (!self.up, 0.);
         }
+    }
+
+    /// The slider moved to `part` of the way down a page
+    fn land(&mut self, top: usize, offset: f32, slack: f32, part: f32, ratio: f32) {
+        self.follow(top, offset, slack);
+        self.from_below = false;
+        self.landed = Some(part);
+        self.laid.insert(top, ratio);
     }
 
     /// How far to move to keep a page's end in place
@@ -661,6 +674,15 @@ impl Reader {
         self.sizes.get(&self.key(i)).map_or(PAGE_RATIO, |&(w, h)| h as f32 / w.max(1) as f32)
     }
 
+    /// Where `part` of the way down a page is, in px
+    fn landing(&self, i: usize, part: f32) -> f32 {
+        let seg = self.segment(i);
+        let tall = self.ratio(i) * self.column_width() * self.zoom;
+        // The last page stops with its end in view
+        let most = if i + 1 == seg.start + seg.len { (tall - f32::from(self.viewport.height)).max(0.) } else { tall };
+        (part * tall).clamp(0., most)
+    }
+
     /// Holds the view still when the top page grows.
     fn track_strip(&mut self) {
         let col = self.column_width() * self.zoom;
@@ -669,11 +691,18 @@ impl Reader {
             return;
         }
         let at = self.strip.logical_scroll_top();
-        self.track.follow(at.item_ix, f32::from(at.offset_in_item) / col, f32::from(self.viewport.height) / 4. / col, self.scrubbing);
-        let hold = self.track.hold(self.ratio(at.item_ix));
-        if hold != 0. {
-            self.track.offset = (self.track.offset + hold).max(0.);
-            self.strip.scroll_to(ListOffset { item_ix: at.item_ix, offset_in_item: px(self.track.offset * col) });
+        self.track.follow(at.item_ix, f32::from(at.offset_in_item) / col, f32::from(self.viewport.height) / 4. / col);
+        let ratio = self.ratio(at.item_ix);
+        if self.track.laid.get(&at.item_ix).is_none_or(|laid| *laid == ratio) {
+            return;
+        }
+        let offset = match self.track.landed {
+            Some(part) => self.landing(at.item_ix, part) / col,
+            None => (self.track.offset + self.track.hold(ratio)).max(0.),
+        };
+        if offset != self.track.offset {
+            self.track.offset = offset;
+            self.strip.scroll_to(ListOffset { item_ix: at.item_ix, offset_in_item: px(offset * col) });
         }
     }
 
@@ -1101,11 +1130,11 @@ impl Reader {
             }
             Mode::Vertical => {
                 self.glide = 0.;
-                let tall = self.ratio(i) * self.column_width() * self.zoom;
-                // The last page stops with its end in view
-                let most = if i + 1 == seg.start + n { (tall - f32::from(self.viewport.height)).max(0.) } else { tall };
-                let into = (self.scrub_at * n as f32 - (i - seg.start) as f32) * tall;
-                self.strip.scroll_to(ListOffset { item_ix: i, offset_in_item: px(into.min(most)) });
+                let col = self.column_width() * self.zoom;
+                let part = self.scrub_at * n as f32 - (i - seg.start) as f32;
+                let (into, ratio) = (self.landing(i, part), self.ratio(i));
+                self.track.land(i, into / col, f32::from(self.viewport.height) / 4. / col, part, ratio);
+                self.strip.scroll_to(ListOffset { item_ix: i, offset_in_item: px(into) });
             }
         }
         cx.notify();
@@ -1120,13 +1149,22 @@ impl Reader {
         if self.scrubbing {
             return self.scrub_at * seg.len as f32;
         }
-        let (view, end) = (self.strip.viewport_bounds(), seg.start + seg.len);
-        let first = self.strip.logical_scroll_top().item_ix.clamp(seg.start, end);
-        let spans: Vec<_> = (first..end)
-            .map_while(|i| self.strip.bounds_for_item(i))
-            .map(|b| (f32::from(b.top() - view.top()), f32::from(b.bottom() - view.top())))
+        let (view, end) = (f32::from(self.strip.viewport_bounds().size.height), seg.start + seg.len);
+        let (at, col) = (self.strip.logical_scroll_top(), self.column_width() * self.zoom);
+        let first = at.item_ix.clamp(seg.start, end);
+        // A page that just loaded has no bounds until it's drawn
+        let height = |i| self.strip.bounds_for_item(i).map_or_else(|| self.ratio(i) * col, |b| f32::from(b.size.height));
+        let mut bottom = -f32::from(at.offset_in_item);
+        let spans: Vec<_> = (at.item_ix..end)
+            .map(|i| {
+                let top = bottom;
+                bottom += height(i);
+                (top, bottom)
+            })
+            .take_while(|(top, _)| *top < 2. * view)
+            .skip(first.saturating_sub(at.item_ix))
             .collect();
-        (first - seg.start) as f32 + pages_past(&spans, first + spans.len() == end, f32::from(view.size.height))
+        (first - seg.start) as f32 + pages_past(&spans, first + spans.len() == end, view)
     }
 
     fn scrubber(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2353,32 +2391,45 @@ mod tests {
     #[test]
     fn the_strip_turns_only_after_a_real_move_back() {
         let mut t = super::Track::default();
-        t.follow(5, 1., 0.25, false);
-        t.follow(5, 1.5, 0.25, false);
-        t.follow(5, 1.4, 0.25, false);
+        t.follow(5, 1., 0.25);
+        t.follow(5, 1.5, 0.25);
+        t.follow(5, 1.4, 0.25);
         assert!(!t.up, "a nudge isn't a turn");
-        t.follow(5, 1.6, 0.25, false);
-        t.follow(5, 1.4, 0.25, false);
+        t.follow(5, 1.6, 0.25);
+        t.follow(5, 1.4, 0.25);
         assert!(!t.up, "reading on starts the count again");
-        t.follow(5, 1.2, 0.25, false);
+        t.follow(5, 1.2, 0.25);
         assert!(t.up);
-        t.follow(6, 0., 0.25, false);
+        t.follow(6, 0., 0.25);
         assert!(!t.up, "the page below means reading down");
     }
 
     #[test]
     fn a_page_entered_from_its_end_keeps_its_end_in_place() {
         let mut t = super::Track::default();
-        t.follow(5, 0., 0.25, false);
+        t.follow(5, 0., 0.25);
         t.laid.insert(4, 1.42);
         t.laid.insert(6, 1.42);
-        t.follow(4, 1.4, 0.25, false);
+        t.follow(4, 1.4, 0.25);
         assert_eq!(t.hold(15.), 15. - 1.42);
         assert_eq!(t.hold(1.42), 0.);
-        t.follow(6, 0., 0.25, false);
+        t.follow(6, 0., 0.25);
         assert_eq!(t.hold(15.), 0., "read from its top, it grows downwards");
-        t.follow(4, 0.5, 0.25, true);
+        t.land(4, 0.71, 0.25, 0.5, 1.42);
         assert_eq!(t.hold(15.), 0., "the slider isn't scrolling up");
+    }
+
+    #[test]
+    fn a_slider_jump_remembers_how_far_down_the_page_it_landed() {
+        let mut t = super::Track::default();
+        t.follow(9, 0., 0.25);
+        t.land(4, 1., 0.25, 0.5, 2.);
+        t.follow(4, 1., 0.25);
+        assert_eq!((t.landed, t.from_below), (Some(0.5), false));
+        t.follow(4, 1.5, 0.25);
+        assert_eq!(t.landed, Some(0.75), "scrolling on moves it along");
+        t.follow(3, 1., 0.25);
+        assert_eq!((t.landed, t.from_below), (None, true));
     }
 
     #[test]
