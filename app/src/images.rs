@@ -124,6 +124,11 @@ pub async fn decode_bytes(
     Ok(Arc::new(decode(image).into_iter().map(to_render).collect()))
 }
 
+/// Width and height from the header. AVIF has none here.
+pub fn size(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()
+}
+
 /// The image crate has no AVIF decoder, so those go through rav1d.
 fn open(bytes: &[u8]) -> Result<DynamicImage, String> {
     if image::guess_format(bytes).is_ok_and(|f| f == image::ImageFormat::Avif) {
@@ -220,6 +225,15 @@ mod tests {
 
     fn solid(w: u32, h: u32) -> Picture {
         Arc::new(vec![to_render(red(w, h))])
+    }
+
+    #[test]
+    fn sizes_come_from_the_header() {
+        let mut png = std::io::Cursor::new(vec![]);
+        DynamicImage::new_rgb8(9, 135).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        assert_eq!(size(&png), Some((9, 135)));
+        assert_eq!(size(b"<html>not found</html>"), None);
     }
 
     #[test]
