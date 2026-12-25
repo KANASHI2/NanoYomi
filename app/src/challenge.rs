@@ -260,10 +260,12 @@ impl Check {
                     return;
                 }
                 // This errors once the panel is gone, which means the user closed it.
-                let Ok(cookies) = this.update(cx, |this: &mut Check, _| this.webview.cookies_for_url(&url)) else {
+                let Ok(webview) = this.update(cx, |this: &mut Check, _| this.webview.clone()) else {
                     break;
                 };
-                let cookies = cookies.unwrap_or_default();
+                // Read with the app unlocked, so it doesn't miss frames
+                let cookies = webview.cookies_for_url(&url).unwrap_or_default();
+                drop(webview);
                 if sign_in {
                     last = cookies;
                     continue;

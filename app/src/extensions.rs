@@ -64,7 +64,7 @@ pub fn site_of(name: &str) -> String {
     }
 }
 
-fn split_sites(sources: &[(String, String)]) -> Vec<String> {
+pub fn split_sites(sources: &[(String, String)]) -> Vec<String> {
     let mut sites: Vec<String> = vec![];
     let mut split = false;
     for (lang, name) in sources {

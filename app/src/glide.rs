@@ -1,12 +1,14 @@
 //! Turns mouse wheel notches into a short glide.
 
 use std::cell::RefCell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{IntoElement, Modifiers, MouseDownEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, Styled, Window, canvas, point, px};
 
 /// Seconds to cover about two thirds of what's left
 const SETTLE: f32 = 0.07;
+/// A glide still for this long lost its frame
+const LOST: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 struct Glide {
@@ -22,6 +24,10 @@ pub(crate) fn add(left: f32, by: f32) -> f32 {
 impl Glide {
     fn push(&mut self, by: Point<f32>) {
         self.left = point(add(self.left.x, by.x), add(self.left.y, by.y));
+    }
+
+    fn idle(&self, now: Instant) -> bool {
+        self.at.is_none_or(|at| now.duration_since(at) > LOST)
     }
 
     /// The next piece to scroll by, until it settles
@@ -67,7 +73,7 @@ pub(crate) fn catcher() -> impl IntoElement {
                 let by = ev.delta.pixel_delta(line);
                 let idle = GLIDE.with_borrow_mut(|g| {
                     g.push(point(f32::from(by.x), f32::from(by.y)));
-                    g.at.is_none()
+                    g.idle(Instant::now())
                 });
                 if idle {
                     glide(ev.modifiers, window);
@@ -92,7 +98,6 @@ fn glide(modifiers: Modifiers, window: &mut Window) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn a_notch_goes_the_whole_way_and_settles_quickly() {
@@ -106,6 +111,16 @@ mod tests {
         assert!((gone + 60.).abs() < 0.01, "{gone}");
         assert!((10..30).contains(&frames), "{frames}");
         assert!(g.at.is_none());
+    }
+
+    #[test]
+    fn a_lost_frame_does_not_kill_the_wheel() {
+        let (mut g, start) = (Glide::default(), Instant::now());
+        assert!(g.idle(start));
+        g.push(point(0., -60.));
+        g.step(start);
+        assert!(!g.idle(start + Duration::from_millis(16)), "still gliding");
+        assert!(g.idle(start + Duration::from_millis(150)), "the next notch starts it again");
     }
 
     #[test]
