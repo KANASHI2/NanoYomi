@@ -1251,6 +1251,7 @@ impl Render for Library {
         let undo_count = self.store.read(cx).history_undo().len();
         self.undo_count = undo_count;
         let data_key = (self.data_gen, self.updates_page);
+        let same_view = self.built_view == Some((self.category, self.filter, self.sort, self.reversed));
         let disk = crate::downloads::disk_gen();
         if self.disk_seen != disk {
             self.disk_seen = disk;
@@ -1439,10 +1440,16 @@ impl Render for Library {
         // Swap only what follows the controls, so changing them keeps your scroll position.
         let old = self.list.item_count();
         if self.relayout || items.len() != old {
+            let top = self.list.logical_scroll_top();
+            let stay = same_view && !self.relayout;
             self.relayout = false;
             if keep == self.kept && keep <= old {
                 self.list.splice(keep..old, items.len() - keep);
                 self.list.clone().with_uniform_item_height(tall);
+                // Rows came or went in the same view, so stay put
+                if stay {
+                    self.list.scroll_to(top);
+                }
             } else {
                 self.list.reset_with_uniform_height(items.len(), tall);
             }
