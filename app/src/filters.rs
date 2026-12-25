@@ -1,9 +1,9 @@
-//! A source's search filters, drawn as a side panel in Browse.
+//! A source's search filters, drawn as a side panel in Browse and Migrate.
 //! The host sends them as JSON and the same JSON goes back with each search.
 
-use crate::browse::Browse;
+use crate::catalog::small_button;
 use crate::input::TextInput;
-use crate::{FAINT, HOVER, LINE, MUTED, TEXT, u};
+use crate::{FAINT, HOVER, LINE, MUTED, SURFACE, TEXT, u};
 use crate::theme::rgb;
 use gpui::{
     AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -13,6 +13,14 @@ use std::collections::HashMap;
 
 /// A top-level index, and an index inside its group.
 pub type Path = (usize, Option<usize>);
+
+/// A page with a filters drawer
+pub trait Filtered: Sized + 'static {
+    fn set_filter(&mut self, p: Path, value: usize, cx: &mut Context<Self>);
+    fn apply_filters(&mut self, cx: &mut Context<Self>);
+    fn reset_filters(&mut self, cx: &mut Context<Self>);
+    fn close_filters(&mut self, cx: &mut Context<Self>);
+}
 
 pub fn get_mut(filters: &mut [Value], (i, j): Path) -> Option<&mut Value> {
     let f = filters.get_mut(i)?;
@@ -33,7 +41,7 @@ pub fn paths(filters: &[Value]) -> Vec<(Path, &Value)> {
         .collect()
 }
 
-pub fn text_inputs(filters: &[Value], cx: &mut Context<Browse>) -> HashMap<Path, Entity<TextInput>> {
+pub fn text_inputs<V: 'static>(filters: &[Value], cx: &mut Context<V>) -> HashMap<Path, Entity<TextInput>> {
     paths(filters)
         .into_iter()
         .filter(|(_, f)| f["type"] == "text")
@@ -97,10 +105,10 @@ fn id(p: Path, k: usize) -> SharedString {
     format!("f{}-{}-{k}", p.0, p.1.map_or(-1, |j| j as i64)).into()
 }
 
-fn control(p: Path, f: &Value, inputs: &HashMap<Path, Entity<TextInput>>, cx: &mut Context<Browse>) -> AnyElement {
+fn control<V: Filtered>(p: Path, f: &Value, inputs: &HashMap<Path, Entity<TextInput>>, cx: &mut Context<V>) -> AnyElement {
     let name = f["name"].as_str().unwrap_or("");
     let e = cx.entity().downgrade();
-    let set = |k: usize, _: &mut Context<Browse>| {
+    let set = |k: usize, _: &mut Context<V>| {
         let e = e.clone();
         move |_: &gpui::ClickEvent, _: &mut gpui::Window, cx: &mut gpui::App| {
             let _ = e.update(cx, |this, cx| this.set_filter(p, k, cx));
@@ -162,8 +170,90 @@ fn control(p: Path, f: &Value, inputs: &HashMap<Path, Entity<TextInput>>, cx: &m
     }
 }
 
-pub fn list(filters: &[Value], inputs: &HashMap<Path, Entity<TextInput>>, cx: &mut Context<Browse>) -> AnyElement {
-    div().flex().flex_col().gap(u(16.)).children(filters.iter().enumerate().map(|(i, f)| control((i, None), f, inputs, cx))).into_any_element()
+/// Puts what's typed in the text fields into the filters
+pub fn sync_texts(filters: &mut [Value], inputs: &HashMap<Path, Entity<TextInput>>, cx: &gpui::App) {
+    for (p, input) in inputs {
+        if let Some(f) = get_mut(filters, *p) {
+            f["state"] = json!(input.read(cx).text);
+        }
+    }
+}
+
+/// `apply` is the button that searches
+pub fn drawer<V: Filtered>(
+    title: String,
+    note: SharedString,
+    apply: &'static str,
+    filters: &[Value],
+    inputs: &HashMap<Path, Entity<TextInput>>,
+    scroll: &gpui::ScrollHandle,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let body: Vec<_> = filters.iter().enumerate().map(|(i, f)| control((i, None), f, inputs, cx)).collect();
+    let fields: Vec<_> = inputs.values().cloned().collect();
+    div()
+        .id("filters-panel")
+        .occlude()
+        .absolute()
+        .top_0()
+        .right_0()
+        .bottom_0()
+        .w(u(400.))
+        .bg(rgb(SURFACE))
+        .border_l_1()
+        .border_color(rgb(LINE))
+        .flex()
+        .flex_col()
+        .capture_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, _, cx| {
+            if ev.keystroke.key == "enter" && !fields.iter().any(|i| i.read(cx).is_composing()) {
+                this.apply_filters(cx);
+                cx.stop_propagation();
+            }
+        }))
+        .child(
+            div()
+                .px(u(24.))
+                .pt(u(24.))
+                .pb(u(12.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(u(12.))
+                        .child(div().flex_1().min_w_0().truncate().text_size(u(17.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(small_button("filters-close", "Close", false).on_click(cx.listener(|this, _, _, cx| this.close_filters(cx)))),
+                )
+                .when(!note.is_empty(), |d| d.child(div().text_size(u(13.)).text_color(rgb(MUTED)).child(note))),
+        )
+        .child(
+            div()
+                .id("filters-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                .px(u(24.))
+                .pb(u(24.))
+                .child(div().flex().flex_col().gap(u(16.)).children(body)),
+        )
+        .child(crate::scrollbar(scroll.clone()))
+        .when(!filters.is_empty(), |d| {
+            d.child(
+                div()
+                    .px(u(24.))
+                    .py(u(16.))
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .flex()
+                    .justify_end()
+                    .gap(u(10.))
+                    .child(small_button("filters-reset", "Reset", false).on_click(cx.listener(|this, _, _, cx| this.reset_filters(cx))))
+                    .child(small_button("filters-apply", apply, true).on_click(cx.listener(|this, _, _, cx| this.apply_filters(cx)))),
+            )
+        })
+        .into_any_element()
 }
 
 #[cfg(test)]

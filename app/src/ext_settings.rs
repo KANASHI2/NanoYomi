@@ -2,12 +2,14 @@
 //! Values live in the host under `source_<id>`, where Mihon keeps them too.
 
 use crate::catalog::{chip, small_button};
+use crate::extensions::site_of;
 use crate::input::{InputEvent, TextInput};
+use crate::registry::Registry;
 use crate::store::Store;
 use crate::{FAINT, LINE, MUTED, RULE, SURFACE, Source, TEXT, u};
 use crate::theme::rgb;
 use gpui::{
-    AnyElement, AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, App, AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ParentElement,
     Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -29,20 +31,36 @@ pub struct ExtSettings {
     texts: HashMap<String, Entity<TextInput>>,
     /// The setting saved last, and whether it worked
     saved: Option<(String, bool)>,
+    /// Whether anything was changed since it opened
+    pub changed: bool,
+    /// A line under the title
+    pub note: SharedString,
     _subs: Vec<Subscription>,
 }
 
 impl EventEmitter<Close> for ExtSettings {}
 
 impl ExtSettings {
-    /// `shared` is for a package whose sites share one language list.
-    pub fn new(sources: Vec<Source>, shown: Vec<String>, shared: bool, pkg: String, store: Entity<Store>, cx: &mut Context<Self>) -> Self {
+    /// `site` keeps to one of its sites, `at` starts on a source
+    pub fn open(registry: &Entity<Registry>, store: &Entity<Store>, pkg: &str, site: Option<&str>, at: Option<&str>, cx: &mut App) -> Option<Entity<Self>> {
+        let r = registry.read(cx);
+        let shown = r.enabled_languages(pkg, store.read(cx));
+        let mut infos: Vec<_> = r.sources.iter().filter(|s| s.pkg == pkg && site.is_none_or(|n| site_of(&s.name) == n)).cloned().collect();
+        infos.sort_by_key(|s| (!shown.contains(&s.lang), s.lang.clone()));
+        let sources: Vec<_> = infos.iter().filter_map(|s| r.source(&s.id)).collect();
+        if sources.is_empty() {
+            return None;
+        }
+        let picked = sources.iter().position(|s| Some(s.id.as_str()) == at).unwrap_or(0);
         let offered: Vec<&str> = sources.iter().map(|s| s.lang.as_str()).collect();
         // One site's pick would hide the others
-        let several = shared || shows_several(&offered, &shown);
-        let mut this = ExtSettings { scroll: Default::default(), sources, picked: 0, store, pkg, shown, several, prefs: vec![], status: "Loading…".into(), texts: HashMap::new(), saved: None, _subs: vec![] };
-        this.load(cx);
-        this
+        let several = site.is_some() || shows_several(&offered, &shown);
+        let (store, pkg) = (store.clone(), pkg.to_string());
+        Some(cx.new(|cx| {
+            let mut this = ExtSettings { scroll: Default::default(), sources, picked, store, pkg, shown, several, prefs: vec![], status: "Loading…".into(), texts: HashMap::new(), saved: None, changed: false, note: "".into(), _subs: vec![] };
+            this.load(cx);
+            this
+        }))
     }
 
     fn source(&self) -> Source {
@@ -53,6 +71,7 @@ impl ExtSettings {
         // Keep at least one language or the extension disappears from Browse.
         if !langs.is_empty() && langs != self.shown {
             self.shown = langs.clone();
+            self.changed = true;
             let pkg = self.pkg.clone();
             self.store.update(cx, |s, cx| s.set_languages(&pkg, langs, cx));
         }
@@ -132,6 +151,7 @@ impl ExtSettings {
             p["value"] = value.clone();
         }
         self.saved = None;
+        self.changed = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = source.call(cx, "setSetting", json!({ "key": key, "value": value })).await;
@@ -311,6 +331,7 @@ impl Render for ExtSettings {
                     .child(div().flex_1().min_w_0().truncate().text_size(u(17.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(format!("{name} settings")))
                     .child(small_button("ext-settings-close", "Close", false).on_click(cx.listener(|_, _, _, cx| cx.emit(Close)))),
             )
+            .when(!self.note.is_empty(), |d| d.child(div().px(u(24.)).pb(u(12.)).text_size(u(13.)).text_color(rgb(MUTED)).child(self.note.clone())))
             .child(
                 div()
                     .id("ext-settings-scroll")

@@ -396,19 +396,8 @@ impl Catalog {
             .into_any_element()
     }
 
-    /// Every language the extension offers has its own settings, enabled ones first.
     fn open_settings(&mut self, pkg: &str, site: Option<&str>, cx: &mut Context<Self>) {
-        let registry = self.registry.read(cx);
-        let enabled = registry.enabled_languages(pkg, self.store.read(cx));
-        let mut infos: Vec<_> = registry.sources.iter().filter(|s| s.pkg == pkg && site.is_none_or(|n| extensions::site_of(&s.name) == n)).cloned().collect();
-        infos.sort_by_key(|s| (!enabled.contains(&s.lang), s.lang.clone()));
-        let sources: Vec<_> = infos.iter().filter_map(|s| registry.source(&s.id)).collect();
-        if sources.is_empty() {
-            return;
-        }
-        let store = self.store.clone();
-        let (pkg, shown, shared) = (pkg.to_string(), enabled, site.is_some());
-        let view = cx.new(|cx| crate::ext_settings::ExtSettings::new(sources, shown, shared, pkg, store, cx));
+        let Some(view) = crate::ext_settings::ExtSettings::open(&self.registry, &self.store, pkg, site, None, cx) else { return };
         let sub = cx.subscribe(&view, |this, _, _: &crate::ext_settings::Close, cx| {
             this.settings = None;
             cx.notify();
