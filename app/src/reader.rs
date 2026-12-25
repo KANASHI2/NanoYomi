@@ -297,7 +297,7 @@ impl Reader {
         if self.glide == 0. {
             self.glide_at = Instant::now();
         }
-        self.glide += dy;
+        self.glide = crate::glide::add(self.glide, dy);
         cx.notify();
     }
 
