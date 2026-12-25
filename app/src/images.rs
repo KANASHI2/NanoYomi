@@ -104,6 +104,17 @@ impl ImageCache {
 /// A full-size page can take 15+ MB while it decodes.
 static DECODE_SLOTS: async_lock::Semaphore = async_lock::Semaphore::new(2);
 
+/// A tall page can take 100 MB while it decodes.
+static TALL_SLOT: async_lock::Semaphore = async_lock::Semaphore::new(1);
+
+/// Waits while another tall page decodes. Hold it until done.
+pub async fn tall_slot(size: Option<(u32, u32)>) -> Option<async_lock::SemaphoreGuard<'static>> {
+    if size?.1 <= WHOLE_H {
+        return None;
+    }
+    Some(TALL_SLOT.acquire().await)
+}
+
 /// Reads and deletes a file the host downloaded, then decodes it. Run it off the main thread.
 pub async fn decode_file(
     path: PathBuf,
@@ -284,5 +295,18 @@ mod tests {
         assert_eq!(tiles.iter().map(|t| t.height()).sum::<u32>(), 9000); // 10000 * 720/800
         assert_eq!(fit_width(720)(red(500, 700)).len(), 1);
         assert_eq!(fit_width(720)(red(720, WHOLE_H)).len(), 1, "an ordinary page has no joins");
+    }
+
+    #[test]
+    fn tall_pages_decode_one_at_a_time() {
+        use futures::FutureExt;
+        let tall = Some((800, 13_500));
+        let first = tall_slot(tall).now_or_never().flatten();
+        assert!(first.is_some());
+        assert!(tall_slot(tall).now_or_never().is_none(), "the second waits");
+        assert!(matches!(tall_slot(Some((800, 1475))).now_or_never(), Some(None)), "an ordinary page doesn't");
+        assert!(matches!(tall_slot(None).now_or_never(), Some(None)));
+        drop(first);
+        assert!(tall_slot(tall).now_or_never().flatten().is_some());
     }
 }

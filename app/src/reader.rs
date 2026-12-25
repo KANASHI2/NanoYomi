@@ -73,18 +73,36 @@ struct Track {
     offset: f32,
     /// The page width in px, so resizing isn't a move
     col: f32,
+    up: bool,
+    /// How far it has gone against `up`
+    back: f32,
     /// The top page was entered from its end
     from_below: bool,
+    /// Reading up, with one page filling the screen
+    above: bool,
     /// The ratio each page was last laid out with
     laid: HashMap<usize, f32>,
 }
 
 impl Track {
-    fn follow(&mut self, top: usize, offset: f32, jumped: bool) {
+    /// Turns only after `slack`, so a nudge back is ignored
+    fn follow(&mut self, top: usize, offset: f32, slack: f32, jumped: bool) {
+        let moved = match top.cmp(&self.top) {
+            std::cmp::Ordering::Less => f32::NEG_INFINITY,
+            std::cmp::Ordering::Equal => offset - self.offset,
+            std::cmp::Ordering::Greater => f32::INFINITY,
+        };
         if top != self.top {
             self.from_below = top < self.top && !jumped;
         }
         (self.top, self.offset) = (top, offset);
+        if moved == 0. {
+            return;
+        }
+        self.back = if (moved < 0.) == self.up { 0. } else { self.back + moved.abs() };
+        if self.back > slack {
+            (self.up, self.back) = (!self.up, 0.);
+        }
     }
 
     /// How far to move to keep a page's end in place
@@ -582,6 +600,55 @@ impl Reader {
         self.cache.read(cx).size_of(&self.key(i))
     }
 
+    /// The first and last page worth holding.
+    fn nearby(&self) -> (usize, usize) {
+        let (behind, ahead) = self.window();
+        (self.page.saturating_sub(behind), (self.page + ahead).min(self.pages.len().saturating_sub(1)))
+    }
+
+    /// The page that comes on screen next.
+    fn next_up(&self) -> usize {
+        if self.mode == Mode::Vertical && self.track.above && self.page > 0 { self.page - 1 } else { self.page + 1 }
+    }
+
+    /// The most pixels a page is decoded to.
+    fn decode_size(&self) -> (f32, f32) {
+        let scale = self.scale * self.decoded_zoom;
+        match self.mode {
+            Mode::Paged => (f32::from(self.viewport.width) * scale, f32::from(self.viewport.height) * scale),
+            Mode::Vertical => (self.column_width() * scale, f32::INFINITY),
+        }
+    }
+
+    /// Bytes a page takes once decoded, if its size is known.
+    fn decoded_bytes(&self, i: usize) -> Option<usize> {
+        let &(w, h) = self.sizes.get(&self.key(i))?;
+        let (w, h, (most_w, most_h)) = (w as f32, h as f32, self.decode_size());
+        let scale = (most_w / w.max(1.)).min(most_h / h.max(1.)).min(1.);
+        Some((w * h * scale * scale * 4.) as usize)
+    }
+
+    /// Whether a page fits beside the ones held or loading.
+    fn fits(&self, i: usize, cx: &Context<Self>) -> bool {
+        let cache = self.cache.read(cx);
+        let (lo, hi) = self.nearby();
+        let mut sizes: Vec<Option<usize>> = (lo..=hi)
+            .filter(|n| *n != i)
+            .filter_map(|n| {
+                let held = cache.bytes_of(&self.key(n));
+                if self.inflight.contains(&n) { Some(self.decoded_bytes(n).max(held)) } else { held.map(Some) }
+            })
+            .collect();
+        sizes.push(self.decoded_bytes(i));
+        all_fit(&sizes, cache.budget())
+    }
+
+    /// Whether to decode a page now that its file is here.
+    fn wants(&self, i: usize, cx: &Context<Self>) -> bool {
+        let (lo, hi) = self.nearby();
+        i == self.page || (lo..=hi).contains(&i) && (i == self.next_up() || self.fits(i, cx))
+    }
+
     fn set_size(&mut self, i: usize, size: (u32, u32), cx: &mut Context<Self>) {
         if self.sizes.insert(self.key(i), size) != Some(size) && self.mode == Mode::Vertical {
             self.strip.remeasure_items(i..i + 1);
@@ -602,7 +669,7 @@ impl Reader {
             return;
         }
         let at = self.strip.logical_scroll_top();
-        self.track.follow(at.item_ix, f32::from(at.offset_in_item) / col, self.scrubbing);
+        self.track.follow(at.item_ix, f32::from(at.offset_in_item) / col, f32::from(self.viewport.height) / 4. / col, self.scrubbing);
         let hold = self.track.hold(self.ratio(at.item_ix));
         if hold != 0. {
             self.track.offset = (self.track.offset + hold).max(0.);
@@ -769,9 +836,7 @@ impl Reader {
             return;
         }
         self.save_progress(cx);
-        let (behind, ahead) = self.window();
-        let lo = self.page.saturating_sub(behind);
-        let hi = (self.page + ahead).min(len - 1);
+        let (lo, hi) = self.nearby();
         let outside: Vec<String> = (0..len).filter(|i| *i < lo || *i > hi).map(|i| self.key(i)).collect();
         let released: Vec<_> =
             self.cache.update(cx, |c, _| outside.iter().filter_map(|k| c.remove(k)).flat_map(|p| p.to_vec()).collect());
@@ -785,17 +850,15 @@ impl Reader {
 
     /// Fills the download slots, current page first.
     fn load_next(&mut self, cx: &mut Context<Self>) {
-        let len = self.pages.len();
-        if len == 0 {
+        if self.pages.is_empty() {
             return;
         }
-        let (behind, ahead) = self.window();
-        let lo = self.page.saturating_sub(behind);
-        let hi = (self.page + ahead).min(len - 1);
+        let (lo, hi) = self.nearby();
         while self.inflight.len() < PARALLEL {
             // Only the page on screen is fetched twice, so pages pushing each other out can't loop forever
             let skip = |i: usize| self.failed.contains(&i) || self.inflight.contains(&i) || (i != self.page && self.fetched.contains(&i));
-            let Some(i) = next_fetch(self.cache.read(cx), self.page, lo..=hi, |i| self.key(i), |i| !skip(i), &self.stale) else { break };
+            let missing = |i: usize| self.stale.contains(&i) || !self.cache.read(cx).contains(&self.key(i));
+            let Some(i) = next_fetch(self.page, self.next_up(), lo..=hi, |i| !skip(i) && missing(i), |i| self.fits(i, cx)) else { break };
             self.inflight.insert(i);
             self.fetched.insert(i);
             self.fetch_page(i, cx);
@@ -873,17 +936,14 @@ impl Reader {
         let page = self.pages[i].clone();
         let key = self.key(i);
         let mode = self.mode;
-        let (w, h) = match mode {
-            Mode::Paged => (f32::from(self.viewport.width) * self.scale * self.decoded_zoom, f32::from(self.viewport.height) * self.scale * self.decoded_zoom),
-            Mode::Vertical => (self.column_width() * self.scale * self.decoded_zoom, 0.),
-        };
+        let (w, h) = self.decode_size();
         let generation = self.generation;
         let slot = Arc::new(AtomicU8::new(NO_PROGRESS));
         self.loading.insert(i, slot.clone());
         let incognito = self.store.read(cx).prefs().incognito;
         let session = page_cache::incognito_session();
         cx.spawn(async move |this, cx| {
-            let result: Result<Picture, String> = async {
+            let result: Result<Option<Picture>, String> = async {
                 let cache_key = page.to_string();
                 let k = cache_key.clone();
                 let local = page["local"].as_str().map(PathBuf::from);
@@ -919,6 +979,12 @@ impl Reader {
                         this.set_size(i, size, cx);
                     }
                 });
+                let _tall = images::tall_slot(size).await;
+                // Checked after the wait, so a page scrolled past is skipped
+                let wanted = this.update(cx, |this, cx| this.generation == generation && this.wants(i, cx));
+                if !wanted.unwrap_or(false) {
+                    return Ok(None); // stays on disk until there's room
+                }
                 cx.background_executor()
                     .spawn(async move {
                         let result = match mode {
@@ -928,7 +994,7 @@ impl Reader {
                         if result.is_err() {
                             page_cache::remove(&cache_key); // an error page, not an image
                         }
-                        result
+                        result.map(Some)
                     })
                     .await
             }
@@ -943,7 +1009,7 @@ impl Reader {
                 this.inflight.remove(&i);
                 let (behind, ahead) = this.window();
                 match result {
-                    Ok(picture) if i + behind >= this.page && i <= this.page + ahead => {
+                    Ok(Some(picture)) if i + behind >= this.page && i <= this.page + ahead => {
                         this.stale.remove(&i);
                         if !this.sizes.contains_key(&key) {
                             this.set_size(i, picture_size(&picture), cx);
@@ -1559,23 +1625,21 @@ fn clamp_pan(pan: f32, content: f32, view: f32) -> f32 {
     pan.clamp(-room, room)
 }
 
-/// The next page to fetch, the one on screen first and then ahead before behind
-fn next_fetch(
-    cache: &ImageCache,
-    page: usize,
-    window: RangeInclusive<usize>,
-    key: impl Fn(usize) -> String,
-    allowed: impl Fn(usize) -> bool,
-    stale: &HashSet<usize>,
-) -> Option<usize> {
-    let held: Vec<usize> = window.clone().filter_map(|i| cache.bytes_of(&key(i))).collect();
-    // Preloading into a full cache would push out other pages of this window
-    let full = held.iter().sum::<usize>() + held.iter().max().copied().unwrap_or(0) > cache.budget();
-    std::iter::once(page)
+/// The page on screen, then the next one up, then the rest
+fn next_fetch(page: usize, next_up: usize, window: RangeInclusive<usize>, wanted: impl Fn(usize) -> bool, fits: impl Fn(usize) -> bool) -> Option<usize> {
+    [page, next_up]
+        .into_iter()
         .chain(page + 1..=*window.end())
         .chain(*window.start()..page)
-        .filter(|&i| !full || i == page || i == page + 1)
-        .find(|&i| allowed(i) && (stale.contains(&i) || !cache.contains(&key(i))))
+        .filter(|i| window.contains(i))
+        // Preloading into a full cache would push out other pages of this window
+        .find(|&i| wanted(i) && (i == page || i == next_up || fits(i)))
+}
+
+/// An unknown size counts as the biggest known one
+fn all_fit(sizes: &[Option<usize>], budget: usize) -> bool {
+    let biggest = sizes.iter().flatten().max().copied().unwrap_or(0);
+    sizes.iter().map(|s| s.unwrap_or(biggest)).sum::<usize>() <= budget
 }
 
 /// One choice in the layout panel.
@@ -1786,6 +1850,14 @@ impl Render for Reader {
             }
             if top + 3 >= len {
                 self.append_next_chapter(cx);
+            }
+            // Any sooner could push out a page still on screen
+            let fills = self.strip.bounds_for_item(top).map(|b| b.bottom() >= self.strip.viewport_bounds().bottom());
+            let above = self.track.up && fills.unwrap_or(self.track.above);
+            let turned = std::mem::replace(&mut self.track.above, above) != above;
+            if top == self.page && turned {
+                self.fetched.clear();
+                self.load_next(cx);
             }
             if top != self.page {
                 self.page = top;
@@ -2247,33 +2319,65 @@ mod tests {
         assert!((super::fit_width((400, 600), window) * 1.5 - 800.).abs() < 0.01);
     }
 
+    /// Fetches until nothing more fits, holding `room` pages.
+    fn preload(page: usize, next_up: usize, room: usize) -> Vec<usize> {
+        let mut held: Vec<usize> = vec![];
+        while let Some(i) = super::next_fetch(page, next_up, 0..=7, |i| !held.contains(&i), |_| super::all_fit(&vec![Some(400); held.len() + 1], room * 400)) {
+            held.push(i);
+        }
+        held
+    }
+
     #[test]
     fn preloading_stops_when_the_window_does_not_fit_the_cache() {
-        let picture = || std::sync::Arc::new(vec![std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(10, 10))]))]);
-        // Room for five of the eight pages in the window
-        let mut cache = crate::images::ImageCache::new(5 * 400);
-        let (key, none) = (|i: usize| i.to_string(), std::collections::HashSet::new());
-        let mut loads = 0;
-        while let Some(i) = super::next_fetch(&cache, 2, 0..=7, key, |_| true, &none) {
-            cache.insert(key(i), picture());
-            loads += 1;
-            assert!(loads <= 5, "page {i} pushed another page of the window out");
-        }
-        assert!((2..=6).all(|i| cache.contains(&key(i))));
+        assert_eq!(preload(2, 3, 5), [2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn the_page_above_comes_first_when_reading_up() {
+        assert_eq!(preload(3, 2, 2), [3, 2]);
+        assert_eq!(preload(3, 4, 2), [3, 4]);
+        assert_eq!(preload(0, 1, 1), [0, 1], "the next page loads even when it won't fit");
+    }
+
+    #[test]
+    fn pages_still_loading_count_towards_the_cache() {
+        let (mb, budget) = (1 << 20, 128 << 20);
+        let tall = Some(46 * mb);
+        assert!(super::all_fit(&[tall, tall], budget));
+        assert!(!super::all_fit(&[tall, tall, tall], budget));
+        assert!(!super::all_fit(&[tall, None, None], budget), "an unknown size is taken to be as big");
+        assert!(super::all_fit(&[None, None, None], budget));
+    }
+
+    #[test]
+    fn the_strip_turns_only_after_a_real_move_back() {
+        let mut t = super::Track::default();
+        t.follow(5, 1., 0.25, false);
+        t.follow(5, 1.5, 0.25, false);
+        t.follow(5, 1.4, 0.25, false);
+        assert!(!t.up, "a nudge isn't a turn");
+        t.follow(5, 1.6, 0.25, false);
+        t.follow(5, 1.4, 0.25, false);
+        assert!(!t.up, "reading on starts the count again");
+        t.follow(5, 1.2, 0.25, false);
+        assert!(t.up);
+        t.follow(6, 0., 0.25, false);
+        assert!(!t.up, "the page below means reading down");
     }
 
     #[test]
     fn a_page_entered_from_its_end_keeps_its_end_in_place() {
         let mut t = super::Track::default();
-        t.follow(5, 0., false);
+        t.follow(5, 0., 0.25, false);
         t.laid.insert(4, 1.42);
         t.laid.insert(6, 1.42);
-        t.follow(4, 1.4, false);
+        t.follow(4, 1.4, 0.25, false);
         assert_eq!(t.hold(15.), 15. - 1.42);
         assert_eq!(t.hold(1.42), 0.);
-        t.follow(6, 0., false);
+        t.follow(6, 0., 0.25, false);
         assert_eq!(t.hold(15.), 0., "read from its top, it grows downwards");
-        t.follow(4, 0.5, true);
+        t.follow(4, 0.5, 0.25, true);
         assert_eq!(t.hold(15.), 0., "the slider isn't scrolling up");
     }
 
