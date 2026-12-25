@@ -189,13 +189,14 @@ fn measure(into: Rc<Cell<Bounds<Pixels>>>) -> impl IntoElement {
 }
 
 impl SeriesMenu {
-    /// Offers to undo a removal from the library
+    /// Says what changed in the library, with Undo
     fn undo_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let store = self.store.read(cx);
-        let message = match store.library_undo() {
-            [] => return None,
-            [one] => format!("Removed {} from library.", one.title()),
-            many => format!("Removed {} series from library.", many.len()),
+        let (message, can_undo) = match (store.group_note(), store.library_undo()) {
+            (Some(note), _) => (note.text.clone(), !note.marked.is_empty()),
+            (_, []) => return None,
+            (_, [one]) => (format!("Removed {} from library.", one.title()), true),
+            (_, many) => (format!("Removed {} series from library.", many.len()), true),
         };
         // Stays clear of the update notice in the same corner
         let bottom = if crate::update::pending(store).is_some() { 76. } else { 24. };
@@ -220,10 +221,12 @@ impl SeriesMenu {
                 .bg(rgb(SURFACE))
                 .shadow_lg()
                 .child(div().min_w_0().truncate().text_size(u(13.)).text_color(rgb(crate::BODY)).child(message))
-                .child(crate::catalog::small_button("library-undo-button", "Undo", true).on_click(move |_, _, cx| {
-                    undo.update(cx, |s, cx| s.undo_library_removal(cx));
-                    crate::sync::run(undo.clone(), cx);
-                }))
+                .when(can_undo, |d| {
+                    d.child(crate::catalog::small_button("library-undo-button", "Undo", true).on_click(move |_, _, cx| {
+                        undo.update(cx, |s, cx| if s.group_note().is_some() { s.undo_group(cx) } else { s.undo_library_removal(cx) });
+                        crate::sync::run(undo.clone(), cx);
+                    }))
+                })
                 .child(
                     div()
                         .id("library-undo-dismiss")
@@ -237,7 +240,12 @@ impl SeriesMenu {
                         .text_color(rgb(MUTED))
                         .hover(|s| s.bg(rgb(crate::HOVER)).text_color(rgb(crate::TEXT)))
                         .child(gpui::svg().path("icons/win-close.svg").size(u(12.)).text_color(rgb(MUTED)))
-                        .on_click(move |_, _, cx| dismiss.update(cx, |s, cx| s.dismiss_library_undo(cx))),
+                        .on_click(move |_, _, cx| {
+                            dismiss.update(cx, |s, cx| {
+                                s.dismiss_group_note(cx);
+                                s.dismiss_library_undo(cx);
+                            })
+                        }),
                 )
                 .into_any_element(),
         )
@@ -385,7 +393,7 @@ impl SeriesMenu {
                 if in_library {
                     d.child(item("remove", "Remove from library").text_color(rgb(crate::theme::BAD)).on_click(cx.listener(|this, _, _, cx| {
                         let Some((t, _)) = this.open.take() else { return };
-                        this.store.update(cx, |store, cx| store.remove_from_library(&t.source.id, t.url(), cx));
+                        this.store.update(cx, |store, cx| store.remove_from_library(&[(t.source.id.clone(), t.url().to_string())], cx));
                         crate::sync::run(this.store.clone(), cx);
                         cx.notify();
                     })))
