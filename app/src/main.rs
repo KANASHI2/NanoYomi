@@ -107,7 +107,7 @@ pub fn content_width(window: &Window) -> f32 {
 
 struct Assets;
 
-const ICONS: [(&str, &[u8]); 37] = [
+const ICONS: [(&str, &[u8]); 38] = [
     ("icons/arrow-down.svg", include_bytes!("../assets/icons/arrow-down.svg")),
     ("icons/grid.svg", include_bytes!("../assets/icons/grid.svg")),
     ("icons/rows.svg", include_bytes!("../assets/icons/rows.svg")),
@@ -138,6 +138,7 @@ const ICONS: [(&str, &[u8]); 37] = [
     ("icons/check.svg", include_bytes!("../assets/icons/check.svg")),
     ("icons/sidebar.svg", include_bytes!("../assets/icons/sidebar.svg")),
     ("icons/download.svg", include_bytes!("../assets/icons/download.svg")),
+    ("icons/warning.svg", include_bytes!("../assets/icons/warning.svg")),
     ("icons/spy-hat.svg", include_bytes!("../assets/icons/spy-hat.svg")),
     ("icons/spy-glasses.svg", include_bytes!("../assets/icons/spy-glasses.svg")),
     ("icons/spy-lenses.svg", include_bytes!("../assets/icons/spy-lenses.svg")),
