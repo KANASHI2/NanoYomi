@@ -756,6 +756,20 @@ impl Render for Settings {
             "Space between side-by-side pages in double mode and between pages in vertical mode. Press G in the reader to cycle.",
             div().children(gap_chips),
         );
+        let zoom = prefs.reader_zoom.unwrap_or(1.);
+        let zoom_chips: Vec<_> = crate::reader::ZOOMS
+            .into_iter()
+            .map(|percent| {
+                let (store, value) = (self.store.clone(), percent as f32 / 100.);
+                small_button(("reader-zoom", percent as usize), format!("{percent}%"), zoom == value)
+                    .on_click(move |_, _, cx| store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.reader_zoom = Some(value))))
+            })
+            .collect();
+        let default_zoom = row(
+            "Default zoom",
+            "How large pages open. Zooming in the reader is remembered for that series, and its zoom button or 0 goes back to this.",
+            div().children(zoom_chips),
+        );
         let full = self.store.read(cx).prefs().reader_fullscreen;
         let full_chip = |id: &'static str, label: &'static str, value: bool, store: Entity<Store>| {
             small_button(id, label, full == value).on_click(move |_, _, cx| store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.reader_fullscreen = value)))
@@ -1152,7 +1166,7 @@ impl Render for Settings {
         let many = |rows: Vec<gpui::Div>| card(rows.into_iter().map(IntoElement::into_any_element).collect());
         let sections: Vec<gpui::Div> = match self.page {
             0 => {
-                let paged = [Some(reading), paged_mode.then_some(page_layout), (paged_mode && double).then_some(page_offset), Some(page_spacing)];
+                let paged = [Some(reading), paged_mode.then_some(page_layout), (paged_mode && double).then_some(page_offset), Some(page_spacing), Some(default_zoom)];
                 vec![
                     section("Pages", "", many(paged.into_iter().flatten().collect())),
                     section("Screen", "", one(fullscreen)),

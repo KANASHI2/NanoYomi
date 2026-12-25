@@ -32,6 +32,8 @@ const ZOOM_MAX: f32 = 3.;
 const ZOOM_STEP: f32 = 0.25;
 /// A page's height next to its width, until known
 const PAGE_RATIO: f32 = 1.42;
+/// The default zooms Settings offers, in percent
+pub const ZOOMS: [u32; 6] = [50, 75, 100, 125, 150, 200];
 /// How long one page may take before it's given up on.
 const PAGE_TIMEOUT: Duration = Duration::from_secs(45);
 /// How many pages download at once.
@@ -179,6 +181,8 @@ pub struct Reader {
     decoded_for: Size<Pixels>,
     /// Page zoom, apart from the app's own
     zoom: f32,
+    /// This series' own zoom, or None for the default
+    own_zoom: Option<f32>,
     /// How far the zoomed page's centre sits from the window's centre
     pan: Point<f32>,
     shown: (usize, usize),
@@ -225,6 +229,8 @@ impl Reader {
         let double_page = store.read(cx).prefs().double_page;
         let shift_pages = store.read(cx).prefs().shift_pages;
         let page_gap = store.read(cx).prefs().page_gap;
+        let own_zoom = store.read(cx).get(&source.id, manga["url"].as_str().unwrap_or_default()).and_then(|s| s.reader_zoom);
+        let zoom = start_zoom(own_zoom, store.read(cx).prefs().reader_zoom);
         let mut this = Reader {
             source,
             cache,
@@ -272,10 +278,11 @@ impl Reader {
             stay_fullscreen: cfg!(target_os = "macos") && window.is_fullscreen(),
             refit: false,
             decoded_for: crate::titlebar::viewport(window),
-            zoom: 1.,
+            zoom,
+            own_zoom,
             pan: point(0., 0.),
             shown: (usize::MAX, 0),
-            decoded_zoom: 1.,
+            decoded_zoom: zoom.max(1.),
             stale: HashSet::new(),
             zoom_gen: 0,
         };
@@ -303,12 +310,24 @@ impl Reader {
         }
     }
 
+    /// Zooms, and keeps the new zoom for this series.
     fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
         let zoom = zoom.clamp(ZOOM_MIN, ZOOM_MAX);
-        let ratio = zoom / self.zoom;
-        if ratio == 1. {
-            return;
+        if zoom != self.zoom {
+            self.own_zoom = Some(zoom);
+            self.apply_zoom(zoom, cx);
         }
+    }
+
+    /// Goes back to the default zoom from Settings.
+    fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        self.own_zoom = None;
+        let zoom = start_zoom(None, self.store.read(cx).prefs().reader_zoom);
+        self.apply_zoom(zoom, cx);
+    }
+
+    fn apply_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        let ratio = zoom / self.zoom;
         self.zoom = zoom;
         self.pan = point(self.pan.x * ratio, self.pan.y * ratio);
         if self.mode == Mode::Vertical {
@@ -321,8 +340,14 @@ impl Reader {
         // Sharpen once the zoom settles, keeping the old pictures up until the new ones arrive
         self.zoom_gen += 1;
         let generation = self.zoom_gen;
+        let (store, source, own) = (self.store.clone(), self.source.id.clone(), self.own_zoom);
+        let url = self.manga["url"].as_str().unwrap_or_default().to_string();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(300)).await;
+            // Saves even if the reader closed meanwhile
+            if this.read_with(cx, |this, _| this.zoom_gen == generation).unwrap_or(true) {
+                store.update(cx, |s, cx| s.set_reader_zoom(&source, &url, own, cx));
+            }
             let _ = this.update(cx, |this, cx| {
                 if this.zoom_gen == generation && this.zoom.max(1.) != this.decoded_zoom {
                     this.decoded_zoom = this.zoom.max(1.);
@@ -912,8 +937,11 @@ impl Reader {
             at: now_ms(),
         };
         let (source, manga, chapters) = (self.source.clone(), self.manga.clone(), self.chapters.clone());
+        let own_zoom = self.own_zoom;
         self.store.update(cx, |store, cx| {
             store.update(&source.id, &source.name, &manga, cx, |s| {
+                // A new series may have been zoomed before it was saved
+                s.reader_zoom = own_zoom;
                 if s.chapters.is_empty() {
                     s.chapters = chapters;
                 }
@@ -1420,7 +1448,7 @@ impl Reader {
         match (self.mode, ev.keystroke.key.as_str()) {
             (_, "=" | "+") => self.set_zoom(self.zoom + ZOOM_STEP, cx),
             (_, "-") => self.set_zoom(self.zoom - ZOOM_STEP, cx),
-            (_, "0") => self.set_zoom(1., cx),
+            (_, "0") => self.reset_zoom(cx),
             (_, "escape") => match self.menu {
                 Some(menu) => self.toggle_menu(menu, cx),
                 None => cx.emit(ReaderEvent::Close),
@@ -1805,6 +1833,10 @@ fn fit_width((w, h): (u32, u32), viewport: Size<Pixels>) -> f32 {
     w as f32 * (vw / w.max(1) as f32).min(vh / h.max(1) as f32)
 }
 
+fn start_zoom(own: Option<f32>, default: Option<f32>) -> f32 {
+    own.or(default).unwrap_or(1.).clamp(ZOOM_MIN, ZOOM_MAX)
+}
+
 fn next_page_gap(current: u32) -> u32 {
     PAGE_GAPS.iter().map(|(g, _)| *g).find(|&g| g > current).unwrap_or(0)
 }
@@ -2030,7 +2062,7 @@ impl Render for Reader {
             // The app's zoom shortcuts stop here while reading, so only the page changes size
             .on_action(cx.listener(|this, _: &crate::ZoomIn, _, cx| this.set_zoom(this.zoom + ZOOM_STEP, cx)))
             .on_action(cx.listener(|this, _: &crate::ZoomOut, _, cx| this.set_zoom(this.zoom - ZOOM_STEP, cx)))
-            .on_action(cx.listener(|this, _: &crate::ZoomReset, _, cx| this.set_zoom(1., cx)))
+            .on_action(cx.listener(|this, _: &crate::ZoomReset, _, cx| this.reset_zoom(cx)))
             .on_pinch(cx.listener(|this, ev: &gpui::PinchEvent, _, cx| this.set_zoom(this.zoom * (1. + ev.delta), cx)))
             .size_full()
             .relative()
@@ -2244,7 +2276,7 @@ impl Render for Reader {
                         })))
                         .child(button("zoom-reset", false).min_w(crate::u(62.)).justify_center().child(format!("{:.0}%", self.zoom * 100.)).on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            this.set_zoom(1., cx)
+                            this.reset_zoom(cx)
                         })))
                         .child(button("zoom-in", false).child("+").when(self.zoom >= ZOOM_MAX, |d| d.opacity(0.3)).on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
@@ -2317,6 +2349,14 @@ mod tests {
             frames += 1;
         }
         assert!(left <= 0. && frames < 60);
+    }
+
+    #[test]
+    fn a_series_zoom_wins_over_the_default() {
+        assert_eq!(super::start_zoom(None, None), 1.);
+        assert_eq!(super::start_zoom(None, Some(1.25)), 1.25);
+        assert_eq!(super::start_zoom(Some(2.), Some(1.25)), 2.);
+        assert_eq!(super::start_zoom(Some(9.), None), super::ZOOM_MAX);
     }
 
     #[test]
