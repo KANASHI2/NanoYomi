@@ -12,8 +12,11 @@ use std::sync::Arc;
 // Fixed for now. Could scale with RAM.
 pub const BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
-/// Long webtoon strips are split into tiles no taller than this.
-pub const TILE_H: u32 = 4096;
+/// Pages up to this tall are drawn in one piece.
+const WHOLE_H: u32 = 4096;
+
+/// Taller ones are cut into tiles of this height.
+const TILE_H: u32 = 1024;
 
 pub type Picture = Arc<Vec<Arc<RenderImage>>>;
 
@@ -161,7 +164,7 @@ pub fn fit(w: u32, h: u32) -> impl FnOnce(DynamicImage) -> Vec<DynamicImage> {
 pub fn fit_width(w: u32) -> impl FnOnce(DynamicImage) -> Vec<DynamicImage> {
     move |img| {
         let img = if img.width() > w { img.thumbnail(w, u32::MAX) } else { img };
-        if img.height() <= TILE_H {
+        if img.height() <= WHOLE_H {
             return vec![img];
         }
         (0..img.height()).step_by(TILE_H as usize).map(|y| img.crop_imm(0, y, img.width(), TILE_H.min(img.height() - y))).collect()
@@ -266,5 +269,6 @@ mod tests {
         assert!(tiles.iter().all(|t| t.width() == 720 && t.height() <= TILE_H));
         assert_eq!(tiles.iter().map(|t| t.height()).sum::<u32>(), 9000); // 10000 * 720/800
         assert_eq!(fit_width(720)(red(500, 700)).len(), 1);
+        assert_eq!(fit_width(720)(red(720, WHOLE_H)).len(), 1, "an ordinary page has no joins");
     }
 }

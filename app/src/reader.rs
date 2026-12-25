@@ -9,7 +9,7 @@ use crate::theme::rgb;
 use gpui::{
     Animation, AnimationExt, AnyElement, Bounds, Context, DispatchPhase, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, ScrollEvent, ScrollStrategy, SharedString, Size, StatefulInteractiveElement, Styled,
+    ObjectFit, ParentElement, Pixels, Point, Render, ScrollEvent, ScrollStrategy, SharedString, Size, StatefulInteractiveElement, Styled, StyledImage,
     UniformListScrollHandle, Window, canvas, div, img, list, point, prelude::FluentBuilder, px, relative,
     uniform_list, LineCap, PathBuilder, PathStyle, StrokeOptions,
 };
@@ -1641,7 +1641,8 @@ fn fit_pair((lw, lh): (u32, u32), (rw, rh): (u32, u32), gap: f32, viewport: Size
 fn picture_element(picture: &Picture, width: f32) -> impl IntoElement {
     div().flex().flex_col().children(picture.iter().map(|tile| {
         let s = tile.size(0);
-        img(tile.clone()).w(px(width)).h(px(width * s.height.0 as f32 / s.width.0.max(1) as f32))
+        // Keeping proportions leaves thin lines between tiles
+        img(tile.clone()).object_fit(ObjectFit::Fill).w(px(width)).h(px(width * s.height.0 as f32 / s.width.0.max(1) as f32))
     }))
 }
 
