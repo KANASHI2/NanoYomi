@@ -407,8 +407,8 @@ impl Catalog {
             return;
         }
         let store = self.store.clone();
-        let (pkg, shown) = (pkg.to_string(), enabled);
-        let view = cx.new(|cx| crate::ext_settings::ExtSettings::new(sources, shown, pkg, store, cx));
+        let (pkg, shown, shared) = (pkg.to_string(), enabled, site.is_some());
+        let view = cx.new(|cx| crate::ext_settings::ExtSettings::new(sources, shown, shared, pkg, store, cx));
         let sub = cx.subscribe(&view, |this, _, _: &crate::ext_settings::Close, cx| {
             this.settings = None;
             cx.notify();
