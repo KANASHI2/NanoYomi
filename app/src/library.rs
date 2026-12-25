@@ -575,6 +575,16 @@ impl Library {
         crate::menu::show(source, s.manga.clone(), None, at, cx);
     }
 
+    /// The menu for a card or line, which can start selecting
+    fn card_menu(&self, ix: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.picks.on {
+            return;
+        }
+        let s = &self.series[ix];
+        let source = self.registry.read(cx).source_or_saved(&s.source, &s.source_name);
+        crate::menu::show_with_select(source, s.manga.clone(), at, cx);
+    }
+
     /// Opens a series, or picks it while selecting
     fn click(&mut self, ix: usize, ev: &ClickEvent, cx: &mut Context<Self>) {
         let keys = ev.modifiers();
@@ -1046,7 +1056,7 @@ impl Library {
                     .text_color(rgb(ACCENT_TEXT))
                     .map(|d| if count > 0 { d.child(format!("{count} {word}")) } else { d.child(crate::check(16., ACCENT_TEXT)) }),
             )
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.menu(i, ev.position, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.card_menu(i, ev.position, cx)))
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.click(i, ev, cx)));
         div().w_full().px(u(PAD)).child(row).into_any_element()
     }
@@ -1106,7 +1116,7 @@ impl Library {
             )
             .child(div().text_size(u(13.5)).font_weight(FontWeight::MEDIUM).truncate().child(title))
             .child(div().mt(u(-5.)).text_size(u(12.)).text_color(rgb(FAINT)).truncate().child(sub))
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.menu(i, ev.position, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.card_menu(i, ev.position, cx)))
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.click(i, ev, cx)))
             .into_any_element()
     }

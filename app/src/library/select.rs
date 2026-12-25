@@ -131,6 +131,13 @@ impl Library {
         cx.notify();
     }
 
+    /// Starts from Select in the right-click menu.
+    pub fn pick_first(&mut self, key: Key, cx: &mut Context<Self>) {
+        self.picks = Picks::default();
+        self.picks.click(key, false, &[]);
+        cx.notify();
+    }
+
     pub(super) fn keep_shown_picks(&mut self) {
         if self.picks.on {
             let shown = self.shown_keys();

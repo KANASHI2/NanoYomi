@@ -21,7 +21,12 @@ struct Target {
     manga: Value,
     /// The chapters on disk, when it was opened from Downloaded
     local: Option<Vec<Value>>,
+    /// Whether the menu offers Select
+    select: bool,
 }
+
+/// Starts selecting in the library with this series
+pub struct Select(pub String, pub String);
 
 impl Target {
     fn url(&self) -> &str {
@@ -45,6 +50,7 @@ pub struct SeriesMenu {
 impl EventEmitter<OpenManga> for SeriesMenu {}
 impl EventEmitter<OpenSaved> for SeriesMenu {}
 impl EventEmitter<Resume> for SeriesMenu {}
+impl EventEmitter<Select> for SeriesMenu {}
 
 struct Shared(Entity<SeriesMenu>);
 impl Global for Shared {}
@@ -65,8 +71,16 @@ pub fn init(store: Entity<Store>, cx: &mut App) -> Entity<SeriesMenu> {
 }
 
 pub fn show(source: Source, manga: Value, local: Option<Vec<Value>>, at: Point<Pixels>, cx: &mut App) {
+    open(Target { source, manga, local, select: false }, at, cx);
+}
+
+pub fn show_with_select(source: Source, manga: Value, at: Point<Pixels>, cx: &mut App) {
+    open(Target { source, manga, local: None, select: true }, at, cx);
+}
+
+fn open(target: Target, at: Point<Pixels>, cx: &mut App) {
     cx.global::<Shared>().0.clone().update(cx, |m, cx| {
-        m.open = Some((Target { source, manga, local }, at));
+        m.open = Some((target, at));
         m.menu_categories = false;
         m.confirm_delete = false;
         m.categories_scroll = ScrollHandle::new();
@@ -361,6 +375,13 @@ impl SeriesMenu {
                 d.child(item("resume", if started { "Continue reading" } else { "Start reading" }).on_click(cx.listener(|this, _, _, cx| this.resume(cx))))
             })
             .child(item("open", "Open series").on_click(cx.listener(|this, _, _, cx| this.open_series(cx))))
+            .when(t.select, |d| {
+                d.child(item("select", "Select").on_click(cx.listener(|this, _, _, cx| {
+                    let Some((t, _)) = this.open.take() else { return };
+                    cx.emit(Select(t.source.id.clone(), t.url().to_string()));
+                    cx.notify();
+                })))
+            })
             .when(has_chapters, |d| {
                 d.child(rule())
                     .when(unread, |d| d.child(item("mark-read", "Mark all as read").on_click(cx.listener(move |this, _, _, cx| this.mark_all(&all_read, true, cx)))))
