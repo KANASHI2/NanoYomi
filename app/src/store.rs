@@ -767,6 +767,14 @@ pub struct Prefs {
     /// When the library was last checked for chapters
     #[serde(default)]
     pub last_chapter_check: i64,
+    /// Only check for chapters from the button
+    #[serde(default)]
+    pub launch_check_off: bool,
+    /// Source and category ids left out of every check
+    #[serde(default)]
+    pub paused_sources: Vec<String>,
+    #[serde(default)]
+    pub paused_categories: Vec<i64>,
     /// Where NSFW sources are hidden.
     #[serde(default)]
     pub nsfw: Nsfw,
@@ -792,10 +800,20 @@ pub struct Prefs {
 
 impl Prefs {
     pub fn toggle_pin(&mut self, pkg: &str) {
-        match self.pinned.iter().position(|p| p == pkg) {
-            Some(i) => _ = self.pinned.remove(i),
-            None => self.pinned.push(pkg.into()),
-        }
+        flip(&mut self.pinned, pkg.into());
+    }
+
+    /// Whether checks for new chapters leave this series out
+    pub fn pauses(&self, s: &Series) -> bool {
+        self.paused_sources.contains(&s.source) || s.categories.iter().any(|c| self.paused_categories.contains(c))
+    }
+}
+
+/// Adds it, or takes it out if it's there
+pub fn flip<T: PartialEq>(list: &mut Vec<T>, item: T) {
+    match list.iter().position(|i| *i == item) {
+        Some(i) => _ = list.remove(i),
+        None => list.push(item),
     }
 }
 
@@ -1595,6 +1613,7 @@ impl Store {
         }
         // A new category can reuse the number, so forget it here too
         self.data.prefs.nsfw_categories.retain(|i| *i != id);
+        self.data.prefs.paused_categories.retain(|i| *i != id);
         self.data.renamed_categories.retain(|i| *i != id);
         if self.data.prefs.start_on == id.to_string() {
             self.data.prefs.start_on.clear();
@@ -2289,6 +2308,21 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_source_or_category_leaves_its_series_out() {
+        let mut p = Prefs::default();
+        let mut s = Series::new("1".into(), "S".into(), Value::Null);
+        s.categories = vec![2, 3];
+        assert!(!p.pauses(&s));
+        flip(&mut p.paused_sources, "1".into());
+        assert!(p.pauses(&s));
+        flip(&mut p.paused_sources, "1".into());
+        assert!(!p.pauses(&s));
+        // One paused category is enough
+        flip(&mut p.paused_categories, 3);
+        assert!(p.pauses(&s));
+    }
+
+    #[test]
     fn deleting_a_category_clears_its_nsfw_mark() {
         let mut store = Store::load(std::env::temp_dir().join("nano-no-such-library.json"));
         let cat = |name: &str, order: i64| Category {
@@ -2302,9 +2336,11 @@ mod tests {
         };
         store.data.categories = vec![cat("Reading", 1), cat("Spicy", 2)];
         store.data.prefs.nsfw_categories = vec![2];
+        store.data.prefs.paused_categories = vec![2];
         store.data.prefs.start_on = "2".into();
         store.drop_category(2);
         assert!(store.data.prefs.nsfw_categories.is_empty());
+        assert!(store.data.prefs.paused_categories.is_empty());
         assert!(store.data.prefs.start_on.is_empty());
         // The next category gets number 2 again and starts unmarked.
         let order = store

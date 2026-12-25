@@ -107,12 +107,13 @@ pub fn content_width(window: &Window) -> f32 {
 
 struct Assets;
 
-const ICONS: [(&str, &[u8]); 36] = [
+const ICONS: [(&str, &[u8]); 37] = [
     ("icons/arrow-down.svg", include_bytes!("../assets/icons/arrow-down.svg")),
     ("icons/grid.svg", include_bytes!("../assets/icons/grid.svg")),
     ("icons/rows.svg", include_bytes!("../assets/icons/rows.svg")),
     ("icons/archive.svg", include_bytes!("../assets/icons/archive.svg")),
     ("icons/minus.svg", include_bytes!("../assets/icons/minus.svg")),
+    ("icons/pause.svg", include_bytes!("../assets/icons/pause.svg")),
     ("icons/plus.svg", include_bytes!("../assets/icons/plus.svg")),
     ("icons/upload.svg", include_bytes!("../assets/icons/upload.svg")),
     ("icons/eye.svg", include_bytes!("../assets/icons/eye.svg")),
@@ -594,8 +595,8 @@ struct Root {
     /// The last slide of the panel, and of the sidebar
     panel_slide: usize,
     sidebar_slide: usize,
-    /// The extension whose sidebar row was right-clicked, and where
-    pin_menu: Option<(String, gpui::Point<gpui::Pixels>)>,
+    /// The right-clicked source, its package, and where
+    pin_menu: Option<(String, String, gpui::Point<gpui::Pixels>)>,
     side_moves: sidebar::Reflow,
     side_scroll: gpui::ScrollHandle,
     /// Extension icons shown in the sidebar.
@@ -744,8 +745,8 @@ impl Root {
                 }
             }
             Tab::Settings if self.settings.is_none() => {
-                let store = self.store.clone();
-                self.settings = Some(cx.new(|cx| settings::Settings::new(store, cx)));
+                let (store, registry) = (self.store.clone(), self.registry.clone());
+                self.settings = Some(cx.new(|cx| settings::Settings::new(store, registry, cx)));
             }
             _ => {}
         }

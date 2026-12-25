@@ -1,5 +1,6 @@
 use crate::catalog::small_button;
 use crate::input::{InputEvent, TextInput};
+use crate::registry::Registry;
 use crate::sidebar::{item, ja};
 use crate::store::{Store, SyncStatus};
 use crate::{ACCENT, ACCENT_TEXT, BORDER, FAINT, HOVER, LINE, MUTED, RULE, SURFACE, TEXT, fonts, heading, u};
@@ -94,6 +95,7 @@ fn slide_targets(n: usize, from: usize, over: usize) -> Vec<f32> {
 
 pub struct Settings {
     store: Entity<Store>,
+    registry: Entity<Registry>,
     page: usize,
     /// Shows "Cleared" on the button until the next visit.
     covers_cleared: bool,
@@ -127,8 +129,9 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
+    pub fn new(store: Entity<Store>, registry: Entity<Registry>, cx: &mut Context<Self>) -> Self {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        cx.observe(&registry, |_, _, cx| cx.notify()).detach();
         let plain = |placeholder: &str, text: &str, cx: &mut Context<Self>| {
             let (placeholder, text) = (placeholder.to_string(), text.to_string());
             cx.new(|cx| {
@@ -168,7 +171,92 @@ impl Settings {
         }
         let font_search = plain("Search Google Fonts", "", cx);
         cx.observe(&font_search, |this, _, cx| this.filter_fonts(cx)).detach();
-        Settings { scroll: Default::default(), font_scroll: Default::default(), store, page: 0, covers_cleared: false, pages_cleared: false, sync_host, sync_key, solver, new_category, renaming: None, signing_in: None, track_note: String::new(), login_open: None, login_user, login_pass, backup_note: String::new(), font_open: None, font_files: vec![], font_matches: vec![], font_search, downloading: vec![], font_failed: None, cat_drag: None, cat_moves: 0, cat_w: Default::default(), }
+        Settings { scroll: Default::default(), font_scroll: Default::default(), store, registry, page: 0, covers_cleared: false, pages_cleared: false, sync_host, sync_key, solver, new_category, renaming: None, signing_in: None, track_note: String::new(), login_open: None, login_user, login_pass, backup_note: String::new(), font_open: None, font_files: vec![], font_matches: vec![], font_search, downloading: vec![], font_failed: None, cat_drag: None, cat_moves: 0, cat_w: Default::default(), }
+    }
+
+    /// When Nano looks for new chapters, and what it leaves out
+    fn chapter_checks(&self, cx: &Context<Self>) -> Vec<gpui::Div> {
+        let (store, registry) = (self.store.read(cx), self.registry.read(cx));
+        let (prefs, library) = (store.prefs(), store.library());
+        let off = prefs.launch_check_off;
+        let switch = |id: &'static str, label: &'static str, value: bool| {
+            let store = self.store.clone();
+            small_button(id, label, off == value).on_click(move |_, _, cx| store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.launch_check_off = value)))
+        };
+        let opening = row(
+            "Check when Nano opens",
+            if off { "Nano only looks for new chapters when you click Check for new chapters." } else { "Looks for new chapters each time you start Nano." },
+            div().child(switch("launch-check-off", "Off", true)).child(switch("launch-check-on", "On", false)),
+        );
+
+        let chip = |id: gpui::ElementId, name: String, count: usize, on: bool| {
+            small_button(id, "", on).max_w_full().when(on, |d| d.border_color(rgb(ACCENT))).child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(u(7.))
+                    .when(on, |d| d.child(gpui::svg().path("icons/pause.svg").flex_none().size(u(11.)).text_color(rgb(ACCENT_TEXT))))
+                    .child(div().min_w_0().truncate().child(name))
+                    .child(div().flex_none().font_family(fonts::mono()).text_size(u(12.)).font_weight(FontWeight::NORMAL).text_color(rgb(FAINT)).child(count.to_string())),
+            )
+        };
+        let block = |title: &'static str, note: &'static str, chips: Vec<Stateful<gpui::Div>>, none: &'static str| {
+            div()
+                .w_full()
+                .py(u(14.))
+                .flex()
+                .flex_col()
+                .child(div().text_size(u(15.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().pt(u(2.)).pb(u(10.)).text_size(u(13.)).text_color(rgb(MUTED)).child(note))
+                .children(chips.is_empty().then(|| div().text_size(u(13.)).text_color(rgb(FAINT)).child(none)))
+                .child(div().flex().flex_wrap().gap(u(8.)).children(chips))
+        };
+
+        // Sources with series, and any paused from the sidebar
+        let mut sources: Vec<(String, String, usize)> = registry.sources.iter().filter(|s| prefs.paused_sources.contains(&s.id)).map(|s| (s.id.clone(), s.label(), 0)).collect();
+        for s in &library {
+            match sources.iter_mut().find(|(id, ..)| *id == s.source) {
+                Some((_, _, count)) => *count += 1,
+                None => {
+                    let name = registry.sources.iter().find(|i| i.id == s.source).map_or_else(|| s.source_name.clone(), |i| i.label());
+                    sources.push((s.source.clone(), name, 1));
+                }
+            }
+        }
+        sources.retain(|(id, ..)| !store.hides(crate::store::Area::Sources, id));
+        sources.sort_by_key(|(_, name, _)| name.to_lowercase());
+        let source_chips = sources
+            .into_iter()
+            .map(|(id, name, count)| {
+                let (on, store) = (prefs.paused_sources.contains(&id), self.store.clone());
+                chip(SharedString::from(format!("pause-source-{id}")).into(), name, count, on)
+                    .on_click(move |_, _, cx| store.update(cx, |s, cx| s.edit_prefs(cx, |p| crate::store::flip(&mut p.paused_sources, id.clone()))))
+            })
+            .collect();
+        let category_chips = store
+            .categories()
+            .into_iter()
+            .map(|c| {
+                let (id, on, store) = (c.id, prefs.paused_categories.contains(&c.id), self.store.clone());
+                let count = library.iter().filter(|s| s.categories.contains(&id)).count();
+                chip(("pause-category", id as usize).into(), c.name, count, on)
+                    .on_click(move |_, _, cx| store.update(cx, |s, cx| s.edit_prefs(cx, |p| crate::store::flip(&mut p.paused_categories, id))))
+            })
+            .collect();
+
+        let out = library.iter().filter(|s| prefs.pauses(s)).count();
+        // Without its extension a series can't be checked either
+        let missing = library.iter().filter(|s| !prefs.pauses(s) && registry.orphaned(&s.source)).count();
+        let mut rows = vec![
+            opening,
+            block("Paused sources", "Click a source to leave its series out. You can also right-click it in the sidebar.", source_chips, "No sources yet."),
+            block("Paused categories", "A series is left out if any of its categories is paused.", category_chips, "No categories yet."),
+        ];
+        if !library.is_empty() {
+            rows.push(div().w_full().py(u(12.)).text_size(u(13.)).text_color(rgb(crate::BODY)).child(checked_line(library.len(), out, missing)));
+        }
+        rows
     }
 
     fn add_category(&mut self, cx: &mut Context<Self>) {
@@ -1215,6 +1303,7 @@ impl Render for Settings {
             ],
             2 => vec![
                 section("Startup", "", one(startup)),
+                section("New chapter checks", "Paused sources and categories are left out of every check, including Check for new chapters.", many(self.chapter_checks(cx))),
                 section("Categories", "Shelves for your library, shown as tabs above it. Put a series in one from its page. They sync with your phone through SyncYomi.", one(categories)),
                 section("NSFW", "Based on the content warning each extension repo gives its extensions. A source the repo doesn't flag isn't hidden.", many(vec![nsfw_rows, nsfw_categories])),
             ],
@@ -1286,6 +1375,24 @@ impl Render for Settings {
                     ),
             )
     }
+}
+
+/// How much of the library a check covers
+fn checked_line(total: usize, out: usize, missing: usize) -> String {
+    let mut line = match total - out - missing {
+        n if n == total => format!("All {total} series are checked"),
+        n => format!("{n} of {total} series are checked"),
+    };
+    if out > 0 {
+        line += &format!(", {out} left out");
+    }
+    line += ".";
+    match missing {
+        0 => {}
+        1 => line += " 1 needs an extension that isn’t installed.",
+        n => line += &format!(" {n} need an extension that isn’t installed."),
+    }
+    line
 }
 
 /// A title over a quieter line, taking the room its controls leave.

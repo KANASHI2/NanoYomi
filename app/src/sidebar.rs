@@ -193,22 +193,29 @@ impl Root {
         cx.notify();
     }
 
-    fn pin_menu(&self, pkg: String, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) -> AnyElement {
-        let text = if self.store.read(cx).prefs().pinned.contains(&pkg) { "Unpin" } else { "Pin to top" };
-        let toggle = div().id("pin-toggle").px(u(12.)).py(u(7.)).rounded(u(6.)).text_size(u(13.)).cursor_pointer().hover(|s| s.bg(rgb(HOVER))).child(text);
+    fn pin_menu(&self, id: String, pkg: String, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let prefs = self.store.read(cx).prefs();
+        let pin = if prefs.pinned.contains(&pkg) { "Unpin" } else { "Pin to top" };
+        let pause = if prefs.paused_sources.contains(&id) { "Resume update checks" } else { "Pause update checks" };
+        let entry = |id: &'static str, text: &'static str| div().id(id).px(u(12.)).py(u(7.)).rounded(u(6.)).text_size(u(13.)).cursor_pointer().hover(|s| s.bg(rgb(HOVER))).child(text);
         let menu = div()
             .id("pin-menu")
             .occlude()
-            .w(u(150.))
+            .w(u(190.))
             .p(u(5.))
             .rounded(u(10.))
             .border_1()
             .border_color(rgb(LINE))
             .bg(rgb(SURFACE))
             .shadow_lg()
-            .child(toggle.on_click(cx.listener(move |this, _, _, cx| {
+            .child(entry("pin-toggle", pin).on_click(cx.listener(move |this, _, _, cx| {
                 this.pin_menu = None;
                 this.store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.toggle_pin(&pkg)));
+                cx.notify();
+            })))
+            .child(entry("pause-toggle", pause).on_click(cx.listener(move |this, _, _, cx| {
+                this.pin_menu = None;
+                this.store.update(cx, |s, cx| s.edit_prefs(cx, |p| store::flip(&mut p.paused_sources, id.clone())));
                 cx.notify();
             })))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -243,6 +250,7 @@ impl Root {
         let current = self.browse.read(cx).source_id().map(str::to_string);
         let order: Vec<String> = sources.iter().map(|s| s.id.clone()).collect();
         let pins = self.store.read(cx).prefs().pinned.clone();
+        let paused_sources = self.store.read(cx).prefs().paused_sources.clone();
         let pinned = sources.iter().filter(|s| pins.contains(&s.pkg)).count();
         let divided = pinned > 0 && pinned < sources.len();
         let divider_h = if narrow { 13. } else { 34. };
@@ -294,14 +302,17 @@ impl Root {
                         .into_any_element(),
                     (false, None) => div().flex_none().size(u(6.)).rounded(u(3.)).bg(rgb(if on { ACCENT } else { LINE })).into_any_element(),
                 };
-                let name = if s.lang.is_empty() || s.lang == "all" || s.lang == "en" { s.name.clone() } else { format!("{} · {}", s.name, s.lang) };
-                let id = s.id.clone();
-                let name: SharedString = name.into();
+                let (id, menu_id) = (s.id.clone(), s.id.clone());
+                let name: SharedString = s.label().into();
+                let paused = paused_sources.contains(&s.id);
                 let (grab, target, ids) = (s.id.clone(), s.id.clone(), order.clone());
                 let (here, line) = (s.id.clone(), order.clone());
                 let (pin, pkg) = (pins.contains(&s.pkg), s.pkg.clone());
                 item(SharedString::from(format!("side-{}", s.id)), short, name.clone(), on, narrow)
                     .group("source-row")
+                    .when(paused && !on, |d| d.text_color(rgb(FAINT)))
+                    .when(paused && narrow, |d| d.opacity(0.5))
+                    .when(paused && !narrow, |d| d.child(gpui::svg().path("icons/pause.svg").flex_none().size(u(12.)).text_color(rgb(FAINT))))
                     .when(!narrow, |d| d.child(grip(0.35)))
                     .on_drag(Dragged(grab, pin), move |_, _, _, cx| cx.new(|_| Tip(name.clone())))
                     .drag_over::<Dragged>(move |d, from, _, _| {
@@ -329,7 +340,7 @@ impl Root {
                         this.browse.update(cx, |b, cx| b.select(&id, cx));
                     }))
                     .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                        this.pin_menu = Some((pkg.clone(), ev.position));
+                        this.pin_menu = Some((menu_id.clone(), pkg.clone(), ev.position));
                         cx.notify();
                     }))
                     .into_any_element()
@@ -346,7 +357,7 @@ impl Root {
             });
             source_rows.insert(pinned, self.side_moves.slide("", "", crate::PANEL_BG, divider.into_any_element()));
         }
-        let pin_menu = self.pin_menu.clone().map(|(pkg, at)| self.pin_menu(pkg, at, cx));
+        let pin_menu = self.pin_menu.clone().map(|(id, pkg, at)| self.pin_menu(id, pkg, at, cx));
 
         let sync = match &self.store.read(cx).sync_status {
             SyncStatus::Idle => None,
