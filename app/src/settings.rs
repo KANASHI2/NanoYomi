@@ -178,6 +178,16 @@ impl Settings {
     fn chapter_checks(&self, cx: &Context<Self>) -> Vec<gpui::Div> {
         let (store, registry) = (self.store.read(cx), self.registry.read(cx));
         let (prefs, library) = (store.prefs(), store.library());
+        let off = prefs.launch_check_off;
+        let switch = |id: &'static str, label: &'static str, value: bool| {
+            let store = self.store.clone();
+            small_button(id, label, off == value).on_click(move |_, _, cx| store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.launch_check_off = value)))
+        };
+        let opening = row(
+            "Check when Nano opens",
+            if off { "Nano only looks for new chapters when you click Check for new chapters." } else { "Looks for new chapters each time you start Nano." },
+            div().child(switch("launch-check-off", "Off", true)).child(switch("launch-check-on", "On", false)),
+        );
 
         let chip = |id: gpui::ElementId, name: String, count: usize, on: bool| {
             small_button(id, "", on).max_w_full().when(on, |d| d.border_color(rgb(ACCENT))).child(
@@ -239,6 +249,7 @@ impl Settings {
         // Without its extension a series can't be checked either
         let missing = library.iter().filter(|s| !prefs.pauses(s) && registry.orphaned(&s.source)).count();
         let mut rows = vec![
+            opening,
             block("Paused sources", "Click a source to leave its series out. You can also right-click it in the sidebar.", source_chips, "No sources yet."),
             block("Paused categories", "A series is left out if any of its categories is paused.", category_chips, "No categories yet."),
         ];

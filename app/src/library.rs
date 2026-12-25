@@ -352,7 +352,9 @@ impl Library {
                 }
                 if registry.read(cx).ready && !this.checked {
                     this.checked = true;
-                    this.check_for_updates(cx);
+                    if !this.store.read(cx).prefs().launch_check_off {
+                        this.check_for_updates(cx);
+                    }
                 }
                 cx.notify();
             }),
@@ -422,7 +424,7 @@ impl Library {
         }
     }
 
-    /// Runs once per launch, and from the button.
+    /// Runs at launch unless that's off, and from the button.
     fn check_for_updates(&mut self, cx: &mut Context<Self>) {
         if self.checking.is_some() {
             return;

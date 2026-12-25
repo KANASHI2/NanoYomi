@@ -231,6 +231,7 @@ fn settings(d: &Data) -> Settings {
             ("hide_cover_labels", flag(p.hide_cover_labels)),
             ("hide_cover_count", flag(p.hide_cover_count)),
             ("last_chapter_check", int(p.last_chapter_check)),
+            ("launch_check_off", flag(p.launch_check_off)),
             ("nsfw.all", flag(n.all)),
             ("nsfw.mixed", flag(n.mixed)),
             ("nsfw.library", flag(n.library)),
@@ -342,6 +343,7 @@ fn apply_settings(d: &mut Data, scalars: HashMap<String, Sql>, items: Vec<(Strin
     p.hide_cover_labels = on("hide_cover_labels", p.hide_cover_labels);
     p.hide_cover_count = on("hide_cover_count", p.hide_cover_count);
     p.last_chapter_check = num("last_chapter_check", p.last_chapter_check);
+    p.launch_check_off = on("launch_check_off", p.launch_check_off);
     p.download_format = match scalars.get("download_format") {
         Some(Sql::Text(v)) if v == "cbz" => Format::Cbz,
         Some(Sql::Text(_)) => Format::Pages,
@@ -990,6 +992,7 @@ mod tests {
                 hide_cover_labels: true,
                 hide_cover_count: true,
                 last_chapter_check: 18,
+                launch_check_off: true,
                 paused_sources: vec!["8".into()],
                 paused_categories: vec![2],
                 nsfw: Nsfw { all: true, mixed: true, library: true, updates: true, history: true, downloaded: true, sources: true, extensions: true },
@@ -1135,6 +1138,7 @@ mod tests {
         expected.prefs.download_badge = false;
         (expected.prefs.hide_cover_dim, expected.prefs.hide_cover_labels, expected.prefs.hide_cover_count) = (false, false, false);
         expected.prefs.last_chapter_check = 0;
+        expected.prefs.launch_check_off = false;
         expected.prefs.paused_sources.clear();
         expected.prefs.paused_categories.clear();
         expected.categories[0].modified = 0;

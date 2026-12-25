@@ -767,6 +767,9 @@ pub struct Prefs {
     /// When the library was last checked for chapters
     #[serde(default)]
     pub last_chapter_check: i64,
+    /// Only check for chapters from the button
+    #[serde(default)]
+    pub launch_check_off: bool,
     /// Source and category ids left out of every check
     #[serde(default)]
     pub paused_sources: Vec<String>,
