@@ -744,6 +744,9 @@ pub struct Prefs {
     /// Empty means the default folder inside Nano's data.
     #[serde(default)]
     pub download_dir: String,
+    /// Empty means the default folder.
+    #[serde(default)]
+    pub screenshot_dir: String,
     #[serde(default)]
     pub download_format: crate::downloads::Format,
     /// Sources, and pages from each, downloaded at once

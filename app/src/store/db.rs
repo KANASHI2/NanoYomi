@@ -219,6 +219,7 @@ fn settings(d: &Data) -> Settings {
             ("last_update_check", int(p.last_update_check)),
             ("dismissed_update", text(&p.dismissed_update)),
             ("download_dir", text(&p.download_dir)),
+            ("screenshot_dir", text(&p.screenshot_dir)),
             ("start_on", text(&p.start_on)),
             ("theme", text(&p.theme)),
             ("floating", flag(p.floating)),
@@ -327,6 +328,7 @@ fn apply_settings(d: &mut Data, scalars: HashMap<String, Sql>, items: Vec<(Strin
     p.last_update_check = num("last_update_check", p.last_update_check);
     p.dismissed_update = txt("dismissed_update", &p.dismissed_update);
     p.download_dir = txt("download_dir", &p.download_dir);
+    p.screenshot_dir = txt("screenshot_dir", &p.screenshot_dir);
     p.start_on = txt("start_on", &p.start_on);
     p.theme = txt("theme", &p.theme);
     p.floating = on("floating", p.floating);
@@ -967,6 +969,7 @@ mod tests {
                 source_order: vec!["2".into(), "1".into()],
                 pinned: vec!["p.two".into(), "p.one".into()],
                 download_dir: "/dl".into(),
+                screenshot_dir: "/shots".into(),
                 start_on: "history".into(),
                 theme: "lilac".into(),
                 floating: true,
@@ -1114,6 +1117,7 @@ mod tests {
         expected.prefs.reader_zoom = None;
         expected.prefs.hide_cover_hero = false;
         expected.prefs.start_on.clear();
+        expected.prefs.screenshot_dir.clear();
         expected.prefs.theme.clear();
         expected.prefs.floating = false;
         (expected.prefs.download_sources, expected.prefs.download_pages) = (None, None);

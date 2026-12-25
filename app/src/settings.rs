@@ -363,6 +363,25 @@ impl Settings {
         .detach();
     }
 
+    fn pick_screenshots(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let _ = this.update(cx, |this, cx| {
+                this.store.update(cx, |s, cx| {
+                    s.edit_prefs(cx, |p| p.screenshot_dir = crate::portable::stored(&path));
+                });
+            });
+        })
+        .detach();
+    }
+
     fn import_backup(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Import".into()) });
         cx.spawn(async move |this, cx| {
@@ -581,6 +600,23 @@ impl Render for Settings {
             div()
                 .child(small_button("folder-change", "Change", false).on_click(cx.listener(|this, _, _, cx| this.pick_downloads(cx))))
                 .children(custom.then(|| small_button("folder-reset", "Default", false).on_click({ let store = self.store.clone(); move |_, _, cx| set_downloads(&store, cx, |p| p.download_dir.clear()) }))),
+        );
+        let (shot_custom, shot_folder) = {
+            let p = self.store.read(cx).prefs();
+            let dir = crate::reader::screenshot_dir(&p.screenshot_dir);
+            (!p.screenshot_dir.is_empty(), dir.display().to_string())
+        };
+        let screenshots = row(
+            "Screenshots folder",
+            format!("{shot_folder}. Press S in the reader to save the current page."),
+            div()
+                .child(small_button("shot-folder-change", "Change", false).on_click(cx.listener(|this, _, _, cx| this.pick_screenshots(cx))))
+                .children(shot_custom.then(|| {
+                    small_button("shot-folder-reset", "Default", false).on_click({
+                        let store = self.store.clone();
+                        move |_, _, cx| store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.screenshot_dir.clear()))
+                    })
+                })),
         );
         let kind = row(
             "Download format",
@@ -1183,7 +1219,7 @@ impl Render for Settings {
                 section("NSFW", "Based on the content warning each extension repo gives its extensions. A source the repo doesn't flag isn't hidden.", many(vec![nsfw_rows, nsfw_categories])),
             ],
             3 => vec![
-                section("Downloads", "", many(vec![downloads, location, kind, badge])),
+                section("Downloads", "", many(vec![downloads, location, kind, badge, screenshots])),
                 section("Download speed", "Lower these if a site starts refusing downloads.", many(vec![sources_limit, pages_limit])),
                 section("Storage", "", many(vec![storage, pages])),
             ],
