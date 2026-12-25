@@ -2,12 +2,14 @@
 //! Values live in the host under `source_<id>`, where Mihon keeps them too.
 
 use crate::catalog::{chip, small_button};
+use crate::extensions::site_of;
 use crate::input::{InputEvent, TextInput};
+use crate::registry::Registry;
 use crate::store::Store;
 use crate::{FAINT, LINE, MUTED, RULE, SURFACE, Source, TEXT, u};
 use crate::theme::rgb;
 use gpui::{
-    AnyElement, AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, App, AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ParentElement,
     Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -21,26 +23,80 @@ pub struct ExtSettings {
     store: Entity<Store>,
     pkg: String,
     shown: Vec<String>,
+    /// Off means picking a language uses only that one
+    several: bool,
     prefs: Vec<Value>,
     status: SharedString,
     scroll: gpui::ScrollHandle,
     texts: HashMap<String, Entity<TextInput>>,
     /// The setting saved last, and whether it worked
     saved: Option<(String, bool)>,
+    /// Whether anything was changed since it opened
+    pub changed: bool,
+    /// A line under the title
+    pub note: SharedString,
     _subs: Vec<Subscription>,
 }
 
 impl EventEmitter<Close> for ExtSettings {}
 
 impl ExtSettings {
-    pub fn new(sources: Vec<Source>, shown: Vec<String>, pkg: String, store: Entity<Store>, cx: &mut Context<Self>) -> Self {
-        let mut this = ExtSettings { scroll: Default::default(), sources, picked: 0, store, pkg, shown, prefs: vec![], status: "Loading…".into(), texts: HashMap::new(), saved: None, _subs: vec![] };
-        this.load(cx);
-        this
+    /// `site` keeps to one of its sites, `at` starts on a source
+    pub fn open(registry: &Entity<Registry>, store: &Entity<Store>, pkg: &str, site: Option<&str>, at: Option<&str>, cx: &mut App) -> Option<Entity<Self>> {
+        let r = registry.read(cx);
+        let shown = r.enabled_languages(pkg, store.read(cx));
+        let mut infos: Vec<_> = r.sources.iter().filter(|s| s.pkg == pkg && site.is_none_or(|n| site_of(&s.name) == n)).cloned().collect();
+        infos.sort_by_key(|s| (!shown.contains(&s.lang), s.lang.clone()));
+        let sources: Vec<_> = infos.iter().filter_map(|s| r.source(&s.id)).collect();
+        if sources.is_empty() {
+            return None;
+        }
+        let picked = sources.iter().position(|s| Some(s.id.as_str()) == at).unwrap_or(0);
+        let offered: Vec<&str> = sources.iter().map(|s| s.lang.as_str()).collect();
+        // One site's pick would hide the others
+        let several = site.is_some() || shows_several(&offered, &shown);
+        let (store, pkg) = (store.clone(), pkg.to_string());
+        Some(cx.new(|cx| {
+            let mut this = ExtSettings { scroll: Default::default(), sources, picked, store, pkg, shown, several, prefs: vec![], status: "Loading…".into(), texts: HashMap::new(), saved: None, changed: false, note: "".into(), _subs: vec![] };
+            this.load(cx);
+            this
+        }))
     }
 
     fn source(&self) -> Source {
         self.sources[self.picked].clone()
+    }
+
+    fn show(&mut self, langs: Vec<String>, cx: &mut Context<Self>) {
+        // Keep at least one language or the extension disappears from Browse.
+        if !langs.is_empty() && langs != self.shown {
+            self.shown = langs.clone();
+            self.changed = true;
+            let pkg = self.pkg.clone();
+            self.store.update(cx, |s, cx| s.set_languages(&pkg, langs, cx));
+        }
+        cx.notify();
+    }
+
+    fn pick(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.picked != i {
+            self.picked = i;
+            self.prefs.clear();
+            self.status = "Loading…".into();
+            self.load(cx);
+        }
+        if !self.several {
+            self.show(vec![self.source().lang], cx);
+        }
+        cx.notify();
+    }
+
+    fn set_several(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.several = on;
+        if !on {
+            self.show(vec![self.source().lang], cx);
+        }
+        cx.notify();
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
@@ -95,6 +151,7 @@ impl ExtSettings {
             p["value"] = value.clone();
         }
         self.saved = None;
+        self.changed = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = source.call(cx, "setSetting", json!({ "key": key, "value": value })).await;
@@ -219,18 +276,20 @@ impl Render for ExtSettings {
         let name = self.sources.first().map(|s| s.name.clone()).unwrap_or_default();
         let languages = (self.sources.len() > 1).then(|| {
             div().flex().flex_wrap().gap(u(6.)).pb(u(8.)).children(self.sources.iter().enumerate().map(|(i, s)| {
-                chip(SharedString::from(format!("ext-lang-{i}")), s.lang.clone(), i == self.picked).on_click(cx.listener(move |this, _, _, cx| {
-                    if this.picked != i {
-                        this.picked = i;
-                        this.prefs.clear();
-                        this.status = "Loading…".into();
-                        this.load(cx);
-                        cx.notify();
-                    }
-                }))
+                chip(SharedString::from(format!("ext-lang-{i}")), s.lang.clone(), i == self.picked).on_click(cx.listener(move |this, _, _, cx| this.pick(i, cx)))
             }))
         });
-        let in_browse = (self.sources.len() > 1).then(|| {
+        let several = (self.sources.len() > 1).then(|| {
+            let on = self.several;
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .pb(u(8.))
+                .child(div().text_size(u(13.)).text_color(rgb(MUTED)).child("Show several languages in Browse"))
+                .child(chip("several-languages", if on { "on" } else { "off" }, on).on_click(cx.listener(move |this, _, _, cx| this.set_several(!on, cx))))
+        });
+        let in_browse = (self.sources.len() > 1 && self.several).then(|| {
             let lang = self.source().lang;
             let on = self.shown.contains(&lang);
             div()
@@ -246,13 +305,7 @@ impl Render for ExtSettings {
                     } else {
                         langs.push(lang.clone());
                     }
-                    // Keep at least one language or the extension disappears from Browse.
-                    if !langs.is_empty() {
-                        this.shown = langs.clone();
-                        let pkg = this.pkg.clone();
-                        this.store.update(cx, |s, cx| s.set_languages(&pkg, langs, cx));
-                        cx.notify();
-                    }
+                    this.show(langs, cx);
                 })))
         });
         div()
@@ -278,6 +331,7 @@ impl Render for ExtSettings {
                     .child(div().flex_1().min_w_0().truncate().text_size(u(17.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(format!("{name} settings")))
                     .child(small_button("ext-settings-close", "Close", false).on_click(cx.listener(|_, _, _, cx| cx.emit(Close)))),
             )
+            .when(!self.note.is_empty(), |d| d.child(div().px(u(24.)).pb(u(12.)).text_size(u(13.)).text_color(rgb(MUTED)).child(self.note.clone())))
             .child(
                 div()
                     .id("ext-settings-scroll")
@@ -288,12 +342,18 @@ impl Render for ExtSettings {
                     .px(u(24.))
                     .pb(u(24.))
                     .children(languages)
+                    .children(several)
                     .children(in_browse)
                     .when(!self.status.is_empty(), |d| d.child(div().py(u(10.)).text_size(u(13.)).text_color(rgb(crate::theme::BAD)).child(self.status.clone())))
                     .children(rows),
             )
             .child(crate::scrollbar(self.scroll.clone()))
     }
+}
+
+/// Counts only languages the extension still offers.
+fn shows_several(offered: &[&str], shown: &[String]) -> bool {
+    shown.iter().filter(|l| offered.contains(&l.as_str())).count() > 1
 }
 
 const SAVED: &str = "Saved";
@@ -329,6 +389,14 @@ mod tests {
         assert_eq!(save_note("ab", "ab", Some(false)), Some("Not saved"));
         // Editing again hides the last result
         assert_eq!(save_note("abc", "ab", Some(true)), Some("Press Enter to save"));
+    }
+
+    #[test]
+    fn several_languages_count_only_when_still_offered() {
+        let shown = ["en".to_string(), "ja".to_string()];
+        assert!(shows_several(&["all", "en", "ja"], &shown));
+        assert!(!shows_several(&["all", "en"], &shown));
+        assert!(!shows_several(&["en", "en"], &shown[..1]));
     }
 
     #[test]

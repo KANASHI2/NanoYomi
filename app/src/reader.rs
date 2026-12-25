@@ -9,7 +9,7 @@ use crate::theme::rgb;
 use gpui::{
     Animation, AnimationExt, AnyElement, Bounds, Context, DispatchPhase, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, ScrollEvent, ScrollStrategy, SharedString, Size, StatefulInteractiveElement, Styled,
+    ObjectFit, ParentElement, Pixels, Point, Render, ScrollEvent, ScrollStrategy, SharedString, Size, StatefulInteractiveElement, Styled, StyledImage,
     UniformListScrollHandle, Window, canvas, div, img, list, point, prelude::FluentBuilder, px, relative,
     uniform_list, LineCap, PathBuilder, PathStyle, StrokeOptions,
 };
@@ -30,6 +30,10 @@ const WHEEL_STEP: f32 = 80.;
 const ZOOM_MIN: f32 = 0.5;
 const ZOOM_MAX: f32 = 3.;
 const ZOOM_STEP: f32 = 0.25;
+/// A page's height next to its width, until known
+const PAGE_RATIO: f32 = 1.42;
+/// The default zooms Settings offers, in percent
+pub const ZOOMS: [u32; 6] = [50, 75, 100, 125, 150, 200];
 /// How long one page may take before it's given up on.
 const PAGE_TIMEOUT: Duration = Duration::from_secs(45);
 /// How many pages download at once.
@@ -64,6 +68,65 @@ struct Segment {
     len: usize,
 }
 
+/// How the vertical strip moves, in page widths
+#[derive(Default)]
+struct Track {
+    top: usize,
+    offset: f32,
+    /// The page width in px, so resizing isn't a move
+    col: f32,
+    up: bool,
+    /// How far it has gone against `up`
+    back: f32,
+    /// The top page was entered from its end
+    from_below: bool,
+    /// How far down the top page the slider landed, 0 to 1
+    landed: Option<f32>,
+    /// Reading up, with one page filling the screen
+    above: bool,
+    /// The ratio each page was last laid out with
+    laid: HashMap<usize, f32>,
+}
+
+impl Track {
+    /// Turns only after `slack`, so a nudge back is ignored
+    fn follow(&mut self, top: usize, offset: f32, slack: f32) {
+        let moved = match top.cmp(&self.top) {
+            std::cmp::Ordering::Less => f32::NEG_INFINITY,
+            std::cmp::Ordering::Equal => offset - self.offset,
+            std::cmp::Ordering::Greater => f32::INFINITY,
+        };
+        if top != self.top {
+            self.from_below = top < self.top;
+            self.landed = None;
+        } else if let (Some(part), Some(laid)) = (&mut self.landed, self.laid.get(&top)) {
+            *part += moved / laid;
+        }
+        (self.top, self.offset) = (top, offset);
+        if moved == 0. {
+            return;
+        }
+        self.back = if (moved < 0.) == self.up { 0. } else { self.back + moved.abs() };
+        if self.back > slack {
+            (self.up, self.back) = (!self.up, 0.);
+        }
+    }
+
+    /// The slider moved to `part` of the way down a page
+    fn land(&mut self, top: usize, offset: f32, slack: f32, part: f32, ratio: f32) {
+        self.follow(top, offset, slack);
+        self.from_below = false;
+        self.landed = Some(part);
+        self.laid.insert(top, ratio);
+    }
+
+    /// How far to move to keep a page's end in place
+    fn hold(&self, ratio: f32) -> f32 {
+        let laid = self.laid.get(&self.top).copied().unwrap_or(ratio);
+        if self.from_below { ratio - laid } else { 0. }
+    }
+}
+
 pub struct Reader {
     source: Source,
     cache: Entity<ImageCache>,
@@ -84,6 +147,9 @@ pub struct Reader {
     /// Space in px between side-by-side pages (double mode) and stacked pages (vertical mode).
     page_gap: u32,
     strip: ListState,
+    track: Track,
+    /// Page sizes, kept after their pictures are dropped
+    sizes: HashMap<String, (u32, u32)>,
     inflight: HashSet<usize>,
     /// Pages that failed. They're retried when the reader moves.
     failed: HashSet<usize>,
@@ -115,6 +181,8 @@ pub struct Reader {
     decoded_for: Size<Pixels>,
     /// Page zoom, apart from the app's own
     zoom: f32,
+    /// This series' own zoom, or None for the default
+    own_zoom: Option<f32>,
     /// How far the zoomed page's centre sits from the window's centre
     pan: Point<f32>,
     shown: (usize, usize),
@@ -161,6 +229,8 @@ impl Reader {
         let double_page = store.read(cx).prefs().double_page;
         let shift_pages = store.read(cx).prefs().shift_pages;
         let page_gap = store.read(cx).prefs().page_gap;
+        let own_zoom = store.read(cx).get(&source.id, manga["url"].as_str().unwrap_or_default()).and_then(|s| s.reader_zoom);
+        let zoom = start_zoom(own_zoom, store.read(cx).prefs().reader_zoom);
         let mut this = Reader {
             source,
             cache,
@@ -181,6 +251,8 @@ impl Reader {
             next_failed: None,
             next_empty: false,
             strip: ListState::new(0, ListAlignment::Top, px(1500.)),
+            track: Track::default(),
+            sizes: HashMap::new(),
             inflight: HashSet::new(),
             failed: HashSet::new(),
             fetched: HashSet::new(),
@@ -206,10 +278,11 @@ impl Reader {
             stay_fullscreen: cfg!(target_os = "macos") && window.is_fullscreen(),
             refit: false,
             decoded_for: crate::titlebar::viewport(window),
-            zoom: 1.,
+            zoom,
+            own_zoom,
             pan: point(0., 0.),
             shown: (usize::MAX, 0),
-            decoded_zoom: 1.,
+            decoded_zoom: zoom.max(1.),
             stale: HashSet::new(),
             zoom_gen: 0,
         };
@@ -237,12 +310,24 @@ impl Reader {
         }
     }
 
+    /// Zooms, and keeps the new zoom for this series.
     fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
         let zoom = zoom.clamp(ZOOM_MIN, ZOOM_MAX);
-        let ratio = zoom / self.zoom;
-        if ratio == 1. {
-            return;
+        if zoom != self.zoom {
+            self.own_zoom = Some(zoom);
+            self.apply_zoom(zoom, cx);
         }
+    }
+
+    /// Goes back to the default zoom from Settings.
+    fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        self.own_zoom = None;
+        let zoom = start_zoom(None, self.store.read(cx).prefs().reader_zoom);
+        self.apply_zoom(zoom, cx);
+    }
+
+    fn apply_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        let ratio = zoom / self.zoom;
         self.zoom = zoom;
         self.pan = point(self.pan.x * ratio, self.pan.y * ratio);
         if self.mode == Mode::Vertical {
@@ -255,8 +340,14 @@ impl Reader {
         // Sharpen once the zoom settles, keeping the old pictures up until the new ones arrive
         self.zoom_gen += 1;
         let generation = self.zoom_gen;
+        let (store, source, own) = (self.store.clone(), self.source.id.clone(), self.own_zoom);
+        let url = self.manga["url"].as_str().unwrap_or_default().to_string();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(300)).await;
+            // Saves even if the reader closed meanwhile
+            if this.read_with(cx, |this, _| this.zoom_gen == generation).unwrap_or(true) {
+                store.update(cx, |s, cx| s.set_reader_zoom(&source, &url, own, cx));
+            }
             let _ = this.update(cx, |this, cx| {
                 if this.zoom_gen == generation && this.zoom.max(1.) != this.decoded_zoom {
                     this.decoded_zoom = this.zoom.max(1.);
@@ -297,7 +388,7 @@ impl Reader {
         if self.glide == 0. {
             self.glide_at = Instant::now();
         }
-        self.glide += dy;
+        self.glide = crate::glide::add(self.glide, dy);
         cx.notify();
     }
 
@@ -377,6 +468,8 @@ impl Reader {
         self.generation += 1;
         self.glide = 0.;
         self.strip.reset(0);
+        self.track = Track::default();
+        self.sizes.clear();
         self.status = "Loading chapter…".into();
         cx.notify();
         let generation = self.generation;
@@ -645,6 +738,99 @@ impl Reader {
         self.cache.read(cx).size_of(&self.key(i))
     }
 
+    /// The first and last page worth holding.
+    fn nearby(&self) -> (usize, usize) {
+        let (behind, ahead) = self.window();
+        (self.page.saturating_sub(behind), (self.page + ahead).min(self.pages.len().saturating_sub(1)))
+    }
+
+    /// The page that comes on screen next.
+    fn next_up(&self) -> usize {
+        if self.mode == Mode::Vertical && self.track.above && self.page > 0 { self.page - 1 } else { self.page + 1 }
+    }
+
+    /// The most pixels a page is decoded to.
+    fn decode_size(&self) -> (f32, f32) {
+        let scale = self.scale * self.decoded_zoom;
+        match self.mode {
+            Mode::Paged => (f32::from(self.viewport.width) * scale, f32::from(self.viewport.height) * scale),
+            Mode::Vertical => (self.column_width() * scale, f32::INFINITY),
+        }
+    }
+
+    /// Bytes a page takes once decoded, if its size is known.
+    fn decoded_bytes(&self, i: usize) -> Option<usize> {
+        let &(w, h) = self.sizes.get(&self.key(i))?;
+        let (w, h, (most_w, most_h)) = (w as f32, h as f32, self.decode_size());
+        let scale = (most_w / w.max(1.)).min(most_h / h.max(1.)).min(1.);
+        Some((w * h * scale * scale * 4.) as usize)
+    }
+
+    /// Whether a page fits beside the ones held or loading.
+    fn fits(&self, i: usize, cx: &Context<Self>) -> bool {
+        let cache = self.cache.read(cx);
+        let (lo, hi) = self.nearby();
+        let mut sizes: Vec<Option<usize>> = (lo..=hi)
+            .filter(|n| *n != i)
+            .filter_map(|n| {
+                let held = cache.bytes_of(&self.key(n));
+                if self.inflight.contains(&n) { Some(self.decoded_bytes(n).max(held)) } else { held.map(Some) }
+            })
+            .collect();
+        sizes.push(self.decoded_bytes(i));
+        all_fit(&sizes, cache.budget())
+    }
+
+    /// Whether to decode a page now that its file is here.
+    fn wants(&self, i: usize, cx: &Context<Self>) -> bool {
+        let (lo, hi) = self.nearby();
+        i == self.page || (lo..=hi).contains(&i) && (i == self.next_up() || self.fits(i, cx))
+    }
+
+    fn set_size(&mut self, i: usize, size: (u32, u32), cx: &mut Context<Self>) {
+        if self.sizes.insert(self.key(i), size) != Some(size) && self.mode == Mode::Vertical {
+            self.strip.remeasure_items(i..i + 1);
+            cx.notify();
+        }
+    }
+
+    /// A page's height next to its width.
+    fn ratio(&self, i: usize) -> f32 {
+        self.sizes.get(&self.key(i)).map_or(PAGE_RATIO, |&(w, h)| h as f32 / w.max(1) as f32)
+    }
+
+    /// Where `part` of the way down a page is, in px
+    fn landing(&self, i: usize, part: f32) -> f32 {
+        let seg = self.segment(i);
+        let tall = self.ratio(i) * self.column_width() * self.zoom;
+        // The last page stops with its end in view
+        let most = if i + 1 == seg.start + seg.len { (tall - f32::from(self.viewport.height)).max(0.) } else { tall };
+        (part * tall).clamp(0., most)
+    }
+
+    /// Holds the view still when the top page grows.
+    fn track_strip(&mut self) {
+        let col = self.column_width() * self.zoom;
+        if self.track.col != col {
+            self.track.col = col;
+            return;
+        }
+        let at = self.strip.logical_scroll_top();
+        self.track.follow(at.item_ix, f32::from(at.offset_in_item) / col, f32::from(self.viewport.height) / 4. / col);
+        let ratio = self.ratio(at.item_ix);
+        if self.track.laid.get(&at.item_ix).is_none_or(|laid| *laid == ratio) {
+            return;
+        }
+        let offset = match self.track.landed {
+            Some(part) => self.landing(at.item_ix, part) / col,
+            None => (self.track.offset + self.track.hold(ratio)).max(0.),
+        };
+        if offset != self.track.offset {
+            self.track.offset = offset;
+            self.strip.scroll_to(ListOffset { item_ix: at.item_ix, offset_in_item: px(offset * col) });
+        }
+    }
+
     /// Whether `self.page` is paired side by side with `self.page + 1`.
     fn showing_pair(&self, cx: &Context<Self>) -> bool {
         self.mode == Mode::Paged
@@ -789,6 +975,7 @@ impl Reader {
         self.loading.clear();
         self.generation += 1;
         self.glide = 0.;
+        self.track = Track::default();
         if !self.pages.is_empty() {
             self.strip.reset(self.pages.len() + 1);
             self.strip.scroll_to(ListOffset { item_ix: self.page, offset_in_item: px(0.) });
@@ -803,9 +990,7 @@ impl Reader {
             return;
         }
         self.save_progress(cx);
-        let (behind, ahead) = self.window();
-        let lo = self.page.saturating_sub(behind);
-        let hi = (self.page + ahead).min(len - 1);
+        let (lo, hi) = self.nearby();
         let outside: Vec<String> = (0..len).filter(|i| *i < lo || *i > hi).map(|i| self.key(i)).collect();
         let released: Vec<_> =
             self.cache.update(cx, |c, _| outside.iter().filter_map(|k| c.remove(k)).flat_map(|p| p.to_vec()).collect());
@@ -819,17 +1004,15 @@ impl Reader {
 
     /// Fills the download slots, current page first.
     fn load_next(&mut self, cx: &mut Context<Self>) {
-        let len = self.pages.len();
-        if len == 0 {
+        if self.pages.is_empty() {
             return;
         }
-        let (behind, ahead) = self.window();
-        let lo = self.page.saturating_sub(behind);
-        let hi = (self.page + ahead).min(len - 1);
+        let (lo, hi) = self.nearby();
         while self.inflight.len() < PARALLEL {
             // Only the page on screen is fetched twice, so pages pushing each other out can't loop forever
             let skip = |i: usize| self.failed.contains(&i) || self.inflight.contains(&i) || (i != self.page && self.fetched.contains(&i));
-            let Some(i) = next_fetch(self.cache.read(cx), self.page, lo..=hi, |i| self.key(i), |i| !skip(i), &self.stale) else { break };
+            let missing = |i: usize| self.stale.contains(&i) || !self.cache.read(cx).contains(&self.key(i));
+            let Some(i) = next_fetch(self.page, self.next_up(), lo..=hi, |i| !skip(i) && missing(i), |i| self.fits(i, cx)) else { break };
             self.inflight.insert(i);
             self.fetched.insert(i);
             self.fetch_page(i, cx);
@@ -854,8 +1037,11 @@ impl Reader {
             at: now_ms(),
         };
         let (source, manga, chapters) = (self.source.clone(), self.manga.clone(), self.chapters.clone());
+        let own_zoom = self.own_zoom;
         self.store.update(cx, |store, cx| {
             store.update(&source.id, &source.name, &manga, cx, |s| {
+                // A new series may have been zoomed before it was saved
+                s.reader_zoom = own_zoom;
                 if s.chapters.is_empty() {
                     s.chapters = chapters;
                 }
@@ -907,17 +1093,14 @@ impl Reader {
         let page = self.pages[i].clone();
         let key = self.key(i);
         let mode = self.mode;
-        let (w, h) = match mode {
-            Mode::Paged => (f32::from(self.viewport.width) * self.scale * self.decoded_zoom, f32::from(self.viewport.height) * self.scale * self.decoded_zoom),
-            Mode::Vertical => (self.column_width() * self.scale * self.decoded_zoom, 0.),
-        };
+        let (w, h) = self.decode_size();
         let generation = self.generation;
         let slot = Arc::new(AtomicU8::new(NO_PROGRESS));
         self.loading.insert(i, slot.clone());
         let incognito = self.store.read(cx).prefs().incognito;
         let session = page_cache::incognito_session();
         cx.spawn(async move |this, cx| {
-            let result: Result<Picture, String> = async {
+            let result: Result<Option<Picture>, String> = async {
                 let cache_key = page.to_string();
                 let k = cache_key.clone();
                 let local = page["local"].as_str().map(PathBuf::from);
@@ -947,6 +1130,18 @@ impl Reader {
                             .await?
                     }
                 };
+                let (bytes, size) = cx.background_executor().spawn(async move { let size = images::size(&bytes); (bytes, size) }).await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(size) = size.filter(|_| this.generation == generation) {
+                        this.set_size(i, size, cx);
+                    }
+                });
+                let _tall = images::tall_slot(size).await;
+                // Checked after the wait, so a page scrolled past is skipped
+                let wanted = this.update(cx, |this, cx| this.generation == generation && this.wants(i, cx));
+                if !wanted.unwrap_or(false) {
+                    return Ok(None); // stays on disk until there's room
+                }
                 cx.background_executor()
                     .spawn(async move {
                         let result = match mode {
@@ -956,7 +1151,7 @@ impl Reader {
                         if result.is_err() {
                             page_cache::remove(&cache_key); // an error page, not an image
                         }
-                        result
+                        result.map(Some)
                     })
                     .await
             }
@@ -971,8 +1166,11 @@ impl Reader {
                 this.inflight.remove(&i);
                 let (behind, ahead) = this.window();
                 match result {
-                    Ok(picture) if i + behind >= this.page && i <= this.page + ahead => {
+                    Ok(Some(picture)) if i + behind >= this.page && i <= this.page + ahead => {
                         this.stale.remove(&i);
+                        if !this.sizes.contains_key(&key) {
+                            this.set_size(i, picture_size(&picture), cx);
+                        }
                         let evicted = this.cache.update(cx, |c, _| c.insert(key, picture));
                         drop_images(cx, None, evicted);
                         if this.mode == Mode::Vertical {
@@ -1060,11 +1258,11 @@ impl Reader {
             }
             Mode::Vertical => {
                 self.glide = 0.;
-                let tall = self.page_size(i, cx).map_or(1.42, |(w, h)| h as f32 / w.max(1) as f32) * self.column_width() * self.zoom;
-                // The last page stops with its end in view
-                let most = if i + 1 == seg.start + n { (tall - f32::from(self.viewport.height)).max(0.) } else { tall };
-                let into = (self.scrub_at * n as f32 - (i - seg.start) as f32) * tall;
-                self.strip.scroll_to(ListOffset { item_ix: i, offset_in_item: px(into.min(most)) });
+                let col = self.column_width() * self.zoom;
+                let part = self.scrub_at * n as f32 - (i - seg.start) as f32;
+                let (into, ratio) = (self.landing(i, part), self.ratio(i));
+                self.track.land(i, into / col, f32::from(self.viewport.height) / 4. / col, part, ratio);
+                self.strip.scroll_to(ListOffset { item_ix: i, offset_in_item: px(into) });
             }
         }
         cx.notify();
@@ -1079,13 +1277,22 @@ impl Reader {
         if self.scrubbing {
             return self.scrub_at * seg.len as f32;
         }
-        let (view, end) = (self.strip.viewport_bounds(), seg.start + seg.len);
-        let first = self.strip.logical_scroll_top().item_ix.clamp(seg.start, end);
-        let spans: Vec<_> = (first..end)
-            .map_while(|i| self.strip.bounds_for_item(i))
-            .map(|b| (f32::from(b.top() - view.top()), f32::from(b.bottom() - view.top())))
+        let (view, end) = (f32::from(self.strip.viewport_bounds().size.height), seg.start + seg.len);
+        let (at, col) = (self.strip.logical_scroll_top(), self.column_width() * self.zoom);
+        let first = at.item_ix.clamp(seg.start, end);
+        // A page that just loaded has no bounds until it's drawn
+        let height = |i| self.strip.bounds_for_item(i).map_or_else(|| self.ratio(i) * col, |b| f32::from(b.size.height));
+        let mut bottom = -f32::from(at.offset_in_item);
+        let spans: Vec<_> = (at.item_ix..end)
+            .map(|i| {
+                let top = bottom;
+                bottom += height(i);
+                (top, bottom)
+            })
+            .take_while(|(top, _)| *top < 2. * view)
+            .skip(first.saturating_sub(at.item_ix))
             .collect();
-        (first - seg.start) as f32 + pages_past(&spans, first + spans.len() == end, f32::from(view.size.height))
+        (first - seg.start) as f32 + pages_past(&spans, first + spans.len() == end, view)
     }
 
     fn scrubber(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1341,7 +1548,7 @@ impl Reader {
         match (self.mode, ev.keystroke.key.as_str()) {
             (_, "=" | "+") => self.set_zoom(self.zoom + ZOOM_STEP, cx),
             (_, "-") => self.set_zoom(self.zoom - ZOOM_STEP, cx),
-            (_, "0") => self.set_zoom(1., cx),
+            (_, "0") => self.reset_zoom(cx),
             (_, "escape") => match self.menu {
                 Some(menu) => self.toggle_menu(menu, cx),
                 None => cx.emit(ReaderEvent::Close),
@@ -1438,6 +1645,7 @@ impl Reader {
                 )
                 .into_any_element();
         }
+        self.track.laid.insert(ix, self.ratio(ix));
         let body = match self.cache.update(cx, |c, _| c.get(&self.key(ix))) {
             Some(picture) => picture_element(&picture, col).into_any_element(),
             None => {
@@ -1445,23 +1653,27 @@ impl Reader {
                 let local_page = ix - seg.start;
                 let failed = self.failed.contains(&ix);
                 let slot = self.inflight.contains(&ix).then(|| self.loading.get(&ix).cloned()).flatten();
-                div()
-                    .w(px(col))
-                    .h(px(col * 1.42))
-                    .flex()
-                    .flex_col()
-                    .gap(crate::u(12.))
-                    .items_center()
-                    .justify_center()
-                    .text_color(rgb(MUTED))
-                    .child(if failed { div().child(format!("Couldn't load page {}", local_page + 1)).into_any_element() } else { spinner(ix, slot) })
-                    .when(failed, |d| {
-                        d.child(div().id(("retry-page", ix)).child(pill("retry", "Retry", false).on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.retry_page(ix, cx)
-                        }))))
-                    })
-                    .into_any_element()
+                let tall = col * self.ratio(ix);
+                // A tall page repeats it so one is always in view
+                let notes = if self.ratio(ix) > 3. { (tall / f32::from(self.viewport.height).max(1.)).ceil() as usize } else { 1 };
+                let note = |n: usize| {
+                    div()
+                        .id(("page-note", n))
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(crate::u(12.))
+                        .items_center()
+                        .justify_center()
+                        .child(if failed { div().child(format!("Couldn't load page {}", local_page + 1)).into_any_element() } else { spinner(ix, slot.clone()) })
+                        .when(failed, |d| {
+                            d.child(div().id(("retry-page", ix)).child(pill("retry", "Retry", false).on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.retry_page(ix, cx)
+                            }))))
+                        })
+                };
+                div().id(("page-wait", ix)).w(px(col)).h(px(tall)).flex().flex_col().text_color(rgb(MUTED)).children((0..notes).map(note)).into_any_element()
             }
         };
         let seg = self.segment(ix);
@@ -1608,23 +1820,21 @@ fn clamp_pan(pan: f32, content: f32, view: f32) -> f32 {
     pan.clamp(-room, room)
 }
 
-/// The next page to fetch, the one on screen first and then ahead before behind
-fn next_fetch(
-    cache: &ImageCache,
-    page: usize,
-    window: RangeInclusive<usize>,
-    key: impl Fn(usize) -> String,
-    allowed: impl Fn(usize) -> bool,
-    stale: &HashSet<usize>,
-) -> Option<usize> {
-    let held: Vec<usize> = window.clone().filter_map(|i| cache.bytes_of(&key(i))).collect();
-    // Preloading into a full cache would push out other pages of this window
-    let full = held.iter().sum::<usize>() + held.iter().max().copied().unwrap_or(0) > cache.budget();
-    std::iter::once(page)
+/// The page on screen, then the next one up, then the rest
+fn next_fetch(page: usize, next_up: usize, window: RangeInclusive<usize>, wanted: impl Fn(usize) -> bool, fits: impl Fn(usize) -> bool) -> Option<usize> {
+    [page, next_up]
+        .into_iter()
         .chain(page + 1..=*window.end())
         .chain(*window.start()..page)
-        .filter(|&i| !full || i == page || i == page + 1)
-        .find(|&i| allowed(i) && (stale.contains(&i) || !cache.contains(&key(i))))
+        .filter(|i| window.contains(i))
+        // Preloading into a full cache would push out other pages of this window
+        .find(|&i| wanted(i) && (i == page || i == next_up || fits(i)))
+}
+
+/// An unknown size counts as the biggest known one
+fn all_fit(sizes: &[Option<usize>], budget: usize) -> bool {
+    let biggest = sizes.iter().flatten().max().copied().unwrap_or(0);
+    sizes.iter().map(|s| s.unwrap_or(biggest)).sum::<usize>() <= budget
 }
 
 /// One choice in the layout panel.
@@ -1752,6 +1962,10 @@ fn fit_width((w, h): (u32, u32), viewport: Size<Pixels>) -> f32 {
     w as f32 * (vw / w.max(1) as f32).min(vh / h.max(1) as f32)
 }
 
+fn start_zoom(own: Option<f32>, default: Option<f32>) -> f32 {
+    own.or(default).unwrap_or(1.).clamp(ZOOM_MIN, ZOOM_MAX)
+}
+
 fn next_page_gap(current: u32) -> u32 {
     PAGE_GAPS.iter().map(|(g, _)| *g).find(|&g| g > current).unwrap_or(0)
 }
@@ -1770,7 +1984,8 @@ fn fit_pair((lw, lh): (u32, u32), (rw, rh): (u32, u32), gap: f32, viewport: Size
 fn picture_element(picture: &Picture, width: f32) -> impl IntoElement {
     div().flex().flex_col().children(picture.iter().map(|tile| {
         let s = tile.size(0);
-        img(tile.clone()).w(px(width)).h(px(width * s.height.0 as f32 / s.width.0.max(1) as f32))
+        // Keeping proportions leaves thin lines between tiles
+        img(tile.clone()).object_fit(ObjectFit::Fill).w(px(width)).h(px(width * s.height.0 as f32 / s.width.0.max(1) as f32))
     }))
 }
 
@@ -1816,6 +2031,7 @@ impl Render for Reader {
 
         // In vertical mode the reading position is the page at the top.
         if self.mode == Mode::Vertical && len > 0 {
+            self.track_strip();
             let viewport_bottom = self.strip.viewport_bounds().bottom() + px(1.);
             let at_end = self.strip.bounds_for_item(len).is_some_and(|b| b.bottom() <= viewport_bottom);
             let top = if at_end { len - 1 } else { self.strip.logical_scroll_top().item_ix.min(len - 1) };
@@ -1833,6 +2049,14 @@ impl Render for Reader {
             }
             if top + 3 >= len {
                 self.append_next_chapter(cx);
+            }
+            // Any sooner could push out a page still on screen
+            let fills = self.strip.bounds_for_item(top).map(|b| b.bottom() >= self.strip.viewport_bounds().bottom());
+            let above = self.track.up && fills.unwrap_or(self.track.above);
+            let turned = std::mem::replace(&mut self.track.above, above) != above;
+            if top == self.page && turned {
+                self.fetched.clear();
+                self.load_next(cx);
             }
             if top != self.page {
                 self.page = top;
@@ -1967,7 +2191,7 @@ impl Render for Reader {
             // The app's zoom shortcuts stop here while reading, so only the page changes size
             .on_action(cx.listener(|this, _: &crate::ZoomIn, _, cx| this.set_zoom(this.zoom + ZOOM_STEP, cx)))
             .on_action(cx.listener(|this, _: &crate::ZoomOut, _, cx| this.set_zoom(this.zoom - ZOOM_STEP, cx)))
-            .on_action(cx.listener(|this, _: &crate::ZoomReset, _, cx| this.set_zoom(1., cx)))
+            .on_action(cx.listener(|this, _: &crate::ZoomReset, _, cx| this.reset_zoom(cx)))
             .on_pinch(cx.listener(|this, ev: &gpui::PinchEvent, _, cx| this.set_zoom(this.zoom * (1. + ev.delta), cx)))
             .size_full()
             .relative()
@@ -2181,7 +2405,7 @@ impl Render for Reader {
                         })))
                         .child(button("zoom-reset", false).min_w(crate::u(62.)).justify_center().child(format!("{:.0}%", self.zoom * 100.)).on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            this.set_zoom(1., cx)
+                            this.reset_zoom(cx)
                         })))
                         .child(button("zoom-in", false).child("+").when(self.zoom >= ZOOM_MAX, |d| d.opacity(0.3)).on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
@@ -2257,6 +2481,14 @@ mod tests {
     }
 
     #[test]
+    fn a_series_zoom_wins_over_the_default() {
+        assert_eq!(super::start_zoom(None, None), 1.);
+        assert_eq!(super::start_zoom(None, Some(1.25)), 1.25);
+        assert_eq!(super::start_zoom(Some(2.), Some(1.25)), 2.);
+        assert_eq!(super::start_zoom(Some(9.), None), super::ZOOM_MAX);
+    }
+
+    #[test]
     fn zoomed_pages_pan_only_as_far_as_their_edges() {
         assert_eq!(super::clamp_pan(500., 800., 1000.), 0.);
         assert_eq!(super::clamp_pan(500., 1600., 1000.), 300.);
@@ -2294,19 +2526,79 @@ mod tests {
         assert!((super::fit_width((400, 600), window) * 1.5 - 800.).abs() < 0.01);
     }
 
+    /// Fetches until nothing more fits, holding `room` pages.
+    fn preload(page: usize, next_up: usize, room: usize) -> Vec<usize> {
+        let mut held: Vec<usize> = vec![];
+        while let Some(i) = super::next_fetch(page, next_up, 0..=7, |i| !held.contains(&i), |_| super::all_fit(&vec![Some(400); held.len() + 1], room * 400)) {
+            held.push(i);
+        }
+        held
+    }
+
     #[test]
     fn preloading_stops_when_the_window_does_not_fit_the_cache() {
-        let picture = || std::sync::Arc::new(vec![std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(10, 10))]))]);
-        // Room for five of the eight pages in the window
-        let mut cache = crate::images::ImageCache::new(5 * 400);
-        let (key, none) = (|i: usize| i.to_string(), std::collections::HashSet::new());
-        let mut loads = 0;
-        while let Some(i) = super::next_fetch(&cache, 2, 0..=7, key, |_| true, &none) {
-            cache.insert(key(i), picture());
-            loads += 1;
-            assert!(loads <= 5, "page {i} pushed another page of the window out");
-        }
-        assert!((2..=6).all(|i| cache.contains(&key(i))));
+        assert_eq!(preload(2, 3, 5), [2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn the_page_above_comes_first_when_reading_up() {
+        assert_eq!(preload(3, 2, 2), [3, 2]);
+        assert_eq!(preload(3, 4, 2), [3, 4]);
+        assert_eq!(preload(0, 1, 1), [0, 1], "the next page loads even when it won't fit");
+    }
+
+    #[test]
+    fn pages_still_loading_count_towards_the_cache() {
+        let (mb, budget) = (1 << 20, 128 << 20);
+        let tall = Some(46 * mb);
+        assert!(super::all_fit(&[tall, tall], budget));
+        assert!(!super::all_fit(&[tall, tall, tall], budget));
+        assert!(!super::all_fit(&[tall, None, None], budget), "an unknown size is taken to be as big");
+        assert!(super::all_fit(&[None, None, None], budget));
+    }
+
+    #[test]
+    fn the_strip_turns_only_after_a_real_move_back() {
+        let mut t = super::Track::default();
+        t.follow(5, 1., 0.25);
+        t.follow(5, 1.5, 0.25);
+        t.follow(5, 1.4, 0.25);
+        assert!(!t.up, "a nudge isn't a turn");
+        t.follow(5, 1.6, 0.25);
+        t.follow(5, 1.4, 0.25);
+        assert!(!t.up, "reading on starts the count again");
+        t.follow(5, 1.2, 0.25);
+        assert!(t.up);
+        t.follow(6, 0., 0.25);
+        assert!(!t.up, "the page below means reading down");
+    }
+
+    #[test]
+    fn a_page_entered_from_its_end_keeps_its_end_in_place() {
+        let mut t = super::Track::default();
+        t.follow(5, 0., 0.25);
+        t.laid.insert(4, 1.42);
+        t.laid.insert(6, 1.42);
+        t.follow(4, 1.4, 0.25);
+        assert_eq!(t.hold(15.), 15. - 1.42);
+        assert_eq!(t.hold(1.42), 0.);
+        t.follow(6, 0., 0.25);
+        assert_eq!(t.hold(15.), 0., "read from its top, it grows downwards");
+        t.land(4, 0.71, 0.25, 0.5, 1.42);
+        assert_eq!(t.hold(15.), 0., "the slider isn't scrolling up");
+    }
+
+    #[test]
+    fn a_slider_jump_remembers_how_far_down_the_page_it_landed() {
+        let mut t = super::Track::default();
+        t.follow(9, 0., 0.25);
+        t.land(4, 1., 0.25, 0.5, 2.);
+        t.follow(4, 1., 0.25);
+        assert_eq!((t.landed, t.from_below), (Some(0.5), false));
+        t.follow(4, 1.5, 0.25);
+        assert_eq!(t.landed, Some(0.75), "scrolling on moves it along");
+        t.follow(3, 1., 0.25);
+        assert_eq!((t.landed, t.from_below), (None, true));
     }
 
     #[test]

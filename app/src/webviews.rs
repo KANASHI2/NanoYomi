@@ -218,33 +218,38 @@ pub fn is_webview_window(cx: &App, id: gpui::WindowId) -> bool {
     cx.windows().iter().any(|w| w.window_id() == id && w.downcast::<WebViewHost>().is_some())
 }
 
+/// Each view's address and its cookies
+fn cookies_of(views: &[Rc<wry::WebView>]) -> Vec<(String, Vec<String>)> {
+    let read = |wv: &Rc<wry::WebView>| {
+        let url = wv.url().ok()?;
+        let cookies = wv.cookies_for_url(&url).ok()?.iter().map(|c| c.to_string()).collect();
+        Some((url, cookies))
+    };
+    views.iter().filter_map(read).collect()
+}
+
 impl WebViewHost {
     fn new(host: Arc<Host>, cx: &mut Context<Self>) -> Self {
         // Android has one cookie store, so extensions expect to read the cookies their views were given.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
-                let Ok((host, fresh)) = this.update(cx, |this: &mut Self, _| (this.host.clone(), this.new_cookies())) else { break };
-                for (url, cookies) in fresh {
-                    let _ = host.set_cookies(&url, cookies).await;
+                let Ok((host, views)) = this.update(cx, |this: &mut Self, _| (this.host.clone(), this.views.values().cloned().collect::<Vec<_>>())) else { break };
+                // Reading runs the event loop, and a locked app would miss frames
+                let found = cookies_of(&views);
+                drop(views);
+                for (url, mut cookies) in found {
+                    if this.update(cx, |this: &mut Self, _| cookies.retain(|c| this.known_cookies.insert(c.clone()))).is_err() {
+                        return;
+                    }
+                    if !cookies.is_empty() {
+                        let _ = host.set_cookies(&url, cookies).await;
+                    }
                 }
             }
         })
         .detach();
         WebViewHost { host, views: HashMap::new(), presented: None, known_cookies: HashSet::new() }
-    }
-
-    /// Cookies set or changed in a view since the last look, by the view's address.
-    fn new_cookies(&mut self) -> Vec<(String, Vec<String>)> {
-        self.views
-            .values()
-            .filter_map(|wv| {
-                let url = wv.url().ok()?;
-                let cookies = wv.cookies_for_url(&url).ok()?;
-                let fresh: Vec<String> = cookies.iter().map(|c| c.to_string()).filter(|c| self.known_cookies.insert(c.clone())).collect();
-                (!fresh.is_empty()).then_some((url, fresh))
-            })
-            .collect()
     }
 
     fn event(&self, view: i64, kind: &str, mut fields: Value) {

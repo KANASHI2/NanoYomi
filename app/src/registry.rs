@@ -20,6 +20,13 @@ pub struct SourceInfo {
     pub base_url: String,
 }
 
+impl SourceInfo {
+    /// The name, with the language when it isn't English
+    pub fn label(&self) -> String {
+        if self.lang.is_empty() || self.lang == "all" || self.lang == "en" { self.name.clone() } else { format!("{} · {}", self.name, self.lang) }
+    }
+}
+
 pub struct Registry {
     host: Arc<Host>,
     data_dir: PathBuf,
@@ -99,6 +106,11 @@ impl Registry {
 
     pub fn source(&self, id: &str) -> Option<Source> {
         self.sources.iter().find(|s| s.id == id).map(|s| Source { host: self.host.clone(), id: s.id.clone(), name: s.name.clone(), lang: s.lang.clone(), base_url: s.base_url.clone(), installed: true })
+    }
+
+    /// Whether the extension behind a saved series is gone
+    pub fn orphaned(&self, id: &str) -> bool {
+        self.ready && !self.sources.iter().any(|s| s.id == id)
     }
 
     /// The installed source whose downloads folder is named `dir`, like "MangaDex (EN)".

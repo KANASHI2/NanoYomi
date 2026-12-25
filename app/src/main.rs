@@ -6,7 +6,6 @@ mod catalog;
 mod challenge;
 mod cache_db;
 mod covers;
-mod dial;
 mod downloads;
 mod ext_settings;
 mod extensions;
@@ -108,9 +107,13 @@ pub fn content_width(window: &Window) -> f32 {
 
 struct Assets;
 
-const ICONS: [(&str, &[u8]); 33] = [
+const ICONS: [(&str, &[u8]); 38] = [
+    ("icons/arrow-down.svg", include_bytes!("../assets/icons/arrow-down.svg")),
+    ("icons/grid.svg", include_bytes!("../assets/icons/grid.svg")),
+    ("icons/rows.svg", include_bytes!("../assets/icons/rows.svg")),
     ("icons/archive.svg", include_bytes!("../assets/icons/archive.svg")),
     ("icons/minus.svg", include_bytes!("../assets/icons/minus.svg")),
+    ("icons/pause.svg", include_bytes!("../assets/icons/pause.svg")),
     ("icons/plus.svg", include_bytes!("../assets/icons/plus.svg")),
     ("icons/upload.svg", include_bytes!("../assets/icons/upload.svg")),
     ("icons/eye.svg", include_bytes!("../assets/icons/eye.svg")),
@@ -135,6 +138,7 @@ const ICONS: [(&str, &[u8]); 33] = [
     ("icons/check.svg", include_bytes!("../assets/icons/check.svg")),
     ("icons/sidebar.svg", include_bytes!("../assets/icons/sidebar.svg")),
     ("icons/download.svg", include_bytes!("../assets/icons/download.svg")),
+    ("icons/warning.svg", include_bytes!("../assets/icons/warning.svg")),
     ("icons/spy-hat.svg", include_bytes!("../assets/icons/spy-hat.svg")),
     ("icons/spy-glasses.svg", include_bytes!("../assets/icons/spy-glasses.svg")),
     ("icons/spy-lenses.svg", include_bytes!("../assets/icons/spy-lenses.svg")),
@@ -200,7 +204,9 @@ pub fn pill(id: &'static str, label: impl Into<SharedString>, primary: bool) -> 
         .items_center()
         .gap_3()
         .cursor_pointer()
-        .child(label.into());
+        // Long names shorten instead of spilling out
+        .max_w_full()
+        .child(div().min_w_0().truncate().child(label.into()));
     if primary {
         d.bg(rgb(ACCENT)).text_color(rgb(theme::ON_ACCENT)).font_weight(FontWeight::SEMIBOLD).hover(|s| s.bg(rgb(ACCENT_TEXT)))
     } else {
@@ -591,8 +597,8 @@ struct Root {
     /// The last slide of the panel, and of the sidebar
     panel_slide: usize,
     sidebar_slide: usize,
-    /// The extension whose sidebar row was right-clicked, and where
-    pin_menu: Option<(String, gpui::Point<gpui::Pixels>)>,
+    /// The right-clicked source, its package, and where
+    pin_menu: Option<(String, String, gpui::Point<gpui::Pixels>)>,
     side_moves: sidebar::Reflow,
     side_scroll: gpui::ScrollHandle,
     /// Extension icons shown in the sidebar.
@@ -627,6 +633,7 @@ impl Root {
                 this.sync_nsfw(cx);
                 cx.notify();
             }),
+            cx.subscribe(&menu, |this, _, ev: &menu::Select, cx| this.library.update(cx, |l, cx| l.pick_first((ev.0.clone(), ev.1.clone()), cx))),
             cx.subscribe_in(&browse, window, |this, _, ev: &OpenManga, window, cx| this.open_manga(ev, window, cx)),
             cx.subscribe_in(&global, window, |this, _, ev: &OpenManga, window, cx| this.open_manga(ev, window, cx)),
             cx.subscribe_in(&global, window, |this, _, ev: &global::SeeAll, window, cx| {
@@ -721,6 +728,8 @@ impl Root {
         self.menu.update(cx, |m, cx| m.close(cx));
         self.library.update(cx, |l, cx| {
             l.updates_page = tab == Tab::Updates;
+            l.stop_picking(cx);
+            l.close_menu(window, cx);
             // Recount on coming back, in case files changed outside Nano
             l.on_disk.clear();
             cx.notify();
@@ -751,8 +760,8 @@ impl Root {
                 }
             }
             Tab::Settings if self.settings.is_none() => {
-                let store = self.store.clone();
-                self.settings = Some(cx.new(|cx| settings::Settings::new(store, cx)));
+                let (store, registry) = (self.store.clone(), self.registry.clone());
+                self.settings = Some(cx.new(|cx| settings::Settings::new(store, registry, cx)));
             }
             _ => {}
         }
@@ -813,6 +822,7 @@ impl Root {
             }
             cx.notify();
         });
+        self.library.update(cx, |l, cx| l.stop_picking(cx));
         self.migrate = Some((view, sub));
         cx.notify();
     }
@@ -1022,10 +1032,8 @@ impl Root {
         let sidebar = self.sidebar(cx).into_any_element();
         let room = px(content_width(window));
         flow::set_room(room);
-        let library = self.library.clone();
         root.track_focus(&self.focus)
-            // The dial counts notches, so it gets them whole
-            .child(glide::catcher(move |cx| library.read(cx).dial_open(cx)))
+            .child(glide::catcher())
             .on_action(cx.listener(|this, _: &ShowLibrary, window, cx| this.show(Tab::Library, window, cx)))
             .on_action(cx.listener(|this, _: &ShowBrowse, window, cx| this.show(Tab::Browse, window, cx)))
             .on_action(cx.listener(|this, _: &ShowExtensions, window, cx| this.show(Tab::Extensions, window, cx)))
@@ -1052,6 +1060,8 @@ impl Root {
                     if !manga.update(cx, |m, cx| m.close_overlay(cx)) {
                         this.close_manga(cx);
                     }
+                } else if this.library.update(cx, |l, cx| l.escape(window, cx)) {
+                    cx.stop_propagation();
                 } else if !cfg!(target_os = "macos") && window.is_fullscreen() && !this.checking(cx) {
                     // macOS does this by itself
                     cx.stop_propagation();

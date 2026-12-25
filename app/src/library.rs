@@ -4,11 +4,12 @@ use crate::u;
 use crate::browse::OpenManga;
 use crate::covers::{CARD_H, CARD_W, Covers, Fetch, cover, cover_with_downloads, download_icon, grid};
 use crate::images::ImageCache;
+use crate::input::{InputEvent, TextInput};
 use crate::registry::Registry;
 use crate::store::{Series, Store, ago, now_ms};
 use crate::segmented::Segmented;
 use crate::theme::rgb;
-use gpui::{AnimationExt, App, ClickEvent, Div, MouseButton, MouseDownEvent, Pixels, Point, Task, px};
+use gpui::{App, ClickEvent, Div, MouseButton, MouseDownEvent, Pixels, Point, Task, px};
 use crate::{ACCENT, ACCENT_TEXT, FAINT, LINE, MUTED, RULE, SURFACE, Source, TEXT, heading, pill};
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, SharedString, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListOffset, ListState,
@@ -19,11 +20,55 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use std::sync::Arc;
 
+mod controls;
+mod select;
+
+pub use select::bar_room;
+
 const PAD: f32 = 40.;
 const GAP: f32 = 20.;
 /// How many recent chapters the Updates page lists.
 const UPDATES: usize = 100;
 const CONTINUE_READING_SIZE: usize = 10;
+/// Failures in a row before a check gives up on a source.
+const TRIES: usize = 3;
+
+/// A source that failed during a check
+#[derive(Clone)]
+struct Failing {
+    id: String,
+    name: String,
+    /// Failures in a row
+    run: usize,
+    error: String,
+    /// Addresses of its series that weren't checked
+    left: Vec<String>,
+}
+
+impl Failing {
+    /// Whether to skip this series, noting it if so
+    fn skips(all: &mut [Failing], source: &str, url: &str) -> bool {
+        let Some(f) = all.iter_mut().find(|f| f.id == source && f.run >= TRIES) else { return false };
+        f.left.push(url.into());
+        true
+    }
+
+    fn note(all: &mut Vec<Failing>, id: &str, name: &str, url: &str, error: Option<&str>) {
+        let i = all.iter().position(|f| f.id == id).unwrap_or_else(|| {
+            all.push(Failing { id: id.into(), name: name.into(), run: 0, error: String::new(), left: vec![] });
+            all.len() - 1
+        });
+        match error {
+            // A removed series says nothing about the site
+            Some(e) if !e.contains("HTTP error 404") && !e.contains("HTTP error 410") => {
+                all[i].run += 1;
+                all[i].error = e.into();
+                all[i].left.push(url.into());
+            }
+            _ => all[i].run = 0,
+        }
+    }
+}
 
 pub struct Resume {
     pub source: Source,
@@ -48,6 +93,8 @@ enum Item {
     Day(usize),
     /// A row of drops from one day, as a range into `drops`.
     Drops(usize, usize),
+    /// Room to scroll the last row above the selection bar
+    Foot,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -55,6 +102,7 @@ enum Filter {
     All,
     New,
     Done,
+    Orphaned,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -80,9 +128,9 @@ impl Sort {
     /// The normal order's name, then the reversed one.
     fn directions(self) -> [&'static str; 2] {
         match self {
-            Sort::LastRead | Sort::LatestChapter => ["Newest first ↓", "Oldest first ↑"],
-            Sort::MostNew | Sort::Unread => ["Most first ↓", "Fewest first ↑"],
-            Sort::Title => ["A–Z ↑", "Z–A ↓"],
+            Sort::LastRead | Sort::LatestChapter => ["Newest first", "Oldest first"],
+            Sort::MostNew | Sort::Unread => ["Most first", "Fewest first"],
+            Sort::Title => ["A–Z", "Z–A"],
         }
     }
 
@@ -175,21 +223,26 @@ pub struct Library {
     /// How the last check went, shown for a moment
     check_note: Option<SharedString>,
     note_clear: Option<Task<()>>,
+    /// Sources the last check gave up on
+    skipped: Vec<Failing>,
+    skipped_open: bool,
+    skipped_closed: Option<Instant>,
     filter: Filter,
     sort: Sort,
     reversed: bool,
     as_list: bool,
     relayout: bool,
-    filter_switch: Segmented,
-    /// Categories, as tabs. `category` is the chosen one's order, or None for all.
+    /// The categories you can pick from
     shelves: Vec<crate::store::Category>,
-    category: Option<i64>,
-    dial: Entity<crate::dial::Dial>,
-    /// Options for the dial, handed over when the controls are drawn.
-    dial_labels: Option<(Vec<String>, usize)>,
+    cats: controls::Cats,
+    /// The ones Continue reading follows
+    shelf_cats: controls::Cats,
+    cat_search: Entity<TextInput>,
     layout_switch: Segmented,
-    sort_open: bool,
-    sort_closed: Option<std::time::Instant>,
+    menu: Option<controls::Menu>,
+    menu_closed: Option<(controls::Menu, Instant)>,
+    /// What had the keyboard before the search field
+    menu_prev: Option<gpui::FocusHandle>,
     kept: usize,
     /// Library indexes after the filter and sort.
     shown: Vec<usize>,
@@ -207,8 +260,9 @@ pub struct Library {
     /// Downloaded chapter counts by source and title, for drawn cards.
     pub on_disk: std::collections::HashMap<(String, String), usize>,
     disk_seen: u64,
-    built_view: Option<(Option<i64>, Filter, Sort, bool)>,
+    built_view: Option<(controls::Cats, Filter, Sort, bool)>,
     fresh_total: usize,
+    picks: select::Picks,
     _subs: Vec<Subscription>,
 }
 
@@ -314,7 +368,11 @@ pub(crate) fn shelf_arrow(
 
 impl Library {
     pub fn new(store: Entity<Store>, registry: Entity<Registry>, cache: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
-        let dial = gpui::AppContext::new(cx, crate::dial::Dial::new);
+        let cat_search = gpui::AppContext::new(cx, |cx| {
+            let mut input = TextInput::new("Find a category", cx);
+            input.compact = true;
+            input
+        });
         let downloads = crate::downloads::get(cx);
         let subs = vec![
             cx.observe(&downloads, |this, _, cx| {
@@ -323,15 +381,8 @@ impl Library {
                     cx.notify();
                 }
             }),
-            cx.subscribe(&dial, |this, _, p: &crate::dial::Picked, cx| {
-                this.category = if p.0 == 0 { None } else { this.shelves.get(p.0 - 1).map(|c| c.id) };
-                // Continue reading is rebuilt for the category, from its start
-                this.data_gen += 1;
-                this.shelf_anim = None;
-                this.shelf_scroll.set_offset(Default::default());
-                this.relayout = true;
-                cx.notify();
-            }),
+            cx.observe(&cat_search, |_, _, cx| cx.notify()),
+            cx.subscribe(&cat_search, |this, _, _: &InputEvent, cx| this.tick_first(cx)),
             cx.observe(&store, |this, _, cx| {
                 this.data_gen += 1;
                 cx.notify();
@@ -339,22 +390,26 @@ impl Library {
             cx.observe(&registry, |this, registry, cx| {
                 // A source's folder needs its language, known once it loads
                 this.on_disk.clear();
+                if this.filter == Filter::Orphaned {
+                    this.built_view = None;
+                }
                 if registry.read(cx).ready && !this.checked {
                     this.checked = true;
-                    this.check_for_updates(cx);
+                    if !this.store.read(cx).prefs().launch_check_off {
+                        this.check_for_updates(None, cx);
+                    }
                 }
                 cx.notify();
             }),
         ];
         let as_list = std::env::var("NANO_LIBRARY").as_deref() == Ok("list");
-        let filter_switch = Segmented::new(&["All", "New chapters", "Caught up"], 0);
-        let layout_switch = Segmented::new(&["Grid", "List"], usize::from(as_list));
+        let layout_switch = Segmented::icons(&["Grid", "List"], &["icons/grid.svg", "icons/rows.svg"], usize::from(as_list));
+        let cats = controls::Cats { ids: store.read(cx).prefs().start_on.parse().into_iter().collect(), all: false };
         Library {
             shelves: vec![],
-            category: store.read(cx).prefs().start_on.parse().ok(),
-            dial,
-            dial_labels: None,
-            filter_switch,
+            shelf_cats: cats.clone(),
+            cats,
+            cat_search,
             layout_switch,
             updates_page: false,
             page_seen: false,
@@ -390,8 +445,12 @@ impl Library {
             // NANO_LIBRARY=list starts in the list view (for testing).
             as_list,
             relayout: false,
-            sort_open: false,
-            sort_closed: None,
+            skipped: vec![],
+            skipped_open: false,
+            skipped_closed: None,
+            menu: None,
+            menu_closed: None,
+            menu_prev: None,
             kept: 0,
             shown: vec![],
             shelf: vec![],
@@ -406,33 +465,49 @@ impl Library {
             disk_seen: 0,
             built_view: None,
             fresh_total: 0,
+            picks: Default::default(),
             _subs: subs,
         }
     }
 
-    /// Runs once per launch, and from the button.
-    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+    /// `retry` only checks what that source had left.
+    fn check_for_updates(&mut self, retry: Option<Failing>, cx: &mut Context<Self>) {
         if self.checking.is_some() {
             return;
         }
-        let targets: Vec<(Source, Value, Arc<Vec<Value>>, bool)> = {
-            let registry = self.registry.read(cx);
+        let mut targets: Vec<(Source, Value, Arc<Vec<Value>>, bool)> = {
+            let (registry, store) = (self.registry.read(cx), self.store.read(cx));
+            let wanted = |s: &&&Series| !store.prefs().pauses(s) && retry.as_ref().is_none_or(|r| r.id == s.source && r.left.iter().any(|url| url == s.url()));
             // A caught up series may have ended since
             let may_end = |s: &Series| s.manga["status"].as_i64() != Some(COMPLETED) && s.stats().caught_up;
-            self.store.read(cx).library().iter().filter_map(|s| Some((registry.source(&s.source)?, s.manga.clone(), s.chapters.clone(), may_end(s)))).collect()
+            store.library().iter().filter(wanted).filter_map(|s| Some((registry.source(&s.source)?, s.manga.clone(), s.chapters.clone(), may_end(s)))).collect()
         };
+        if retry.is_some() {
+            // The ones that failed came first, so leave them for last
+            targets.reverse();
+        }
         if targets.is_empty() {
+            self.skipped.retain(|f| retry.as_ref().is_some_and(|r| r.id != f.id));
             return self.note_check("Nothing to check".into(), cx);
         }
         let total = targets.len();
         cx.spawn(async move |this, cx| {
             let (mut found, mut reached) = (0, false);
+            let mut failing: Vec<Failing> = vec![];
             for (done, (source, manga, existing_chapters, details)) in targets.into_iter().enumerate() {
-                let _ = this.update(cx, |this, cx| {
+                let url = manga["url"].as_str().unwrap_or_default();
+                let wanted = this.update(cx, |this, cx| {
                     this.checking = Some((done, total));
                     cx.notify();
+                    // It may have been paused since the check began
+                    let store = this.store.read(cx);
+                    store.get(&source.id, url).is_some_and(|s| !store.prefs().pauses(s))
                 });
+                if !wanted.unwrap_or(false) || Failing::skips(&mut failing, &source.id, url) {
+                    continue;
+                }
                 let result = source.call(cx, "update", json!({ "manga": manga, "chapters": existing_chapters.as_slice(), "needsDetails": details })).await;
+                Failing::note(&mut failing, &source.id, &source.name, url, result.as_ref().err().map(String::as_str));
                 let Ok(v) = result else { continue };
                 reached = true;
                 let chapters = v["chapters"].as_array().cloned().unwrap_or_default();
@@ -444,7 +519,7 @@ impl Library {
                         }
                         let site = if details { &v["siteUrl"] } else { &manga["siteUrl"] };
                         store.follow_rename(&source.id, manga["url"].as_str().unwrap_or_default(), site.as_str(), &chapters, cx);
-                        let auto = store.prefs().auto_download;
+                        let auto = store.get(&source.id, manga["url"].as_str().unwrap_or_default()).is_some_and(|s| store.prefs().downloads(s));
                         store.update(&source.id, &source.name, &manga, cx, |s| {
                             let known: std::collections::HashSet<String> = s.chapters.iter().filter_map(|c| c["url"].as_str().map(str::to_string)).collect();
                             // Only when the list was known before, or a first check would download everything.
@@ -470,7 +545,16 @@ impl Library {
             }
             let _ = this.update(cx, |this, cx| {
                 this.checking = None;
-                if reached {
+                failing.retain(|f| f.run >= TRIES);
+                match &retry {
+                    Some(r) => {
+                        this.skipped.retain(|f| f.id != r.id);
+                        this.skipped.extend(failing);
+                    }
+                    // Nothing reached means you're offline
+                    None => this.skipped = if reached { failing } else { vec![] },
+                }
+                if reached && retry.is_none() {
                     this.store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.last_chapter_check = now_ms()));
                 }
                 match (reached, found) {
@@ -495,6 +579,85 @@ impl Library {
         cx.notify();
     }
 
+    /// Skipped sources, with the reasons behind a click
+    fn skipped_note(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let store = self.store.read(cx);
+        let area = if self.updates_page { crate::store::Area::Updates } else { crate::store::Area::Library };
+        let shown: Vec<Failing> = self.skipped.iter().filter(|f| !store.prefs().paused_sources.contains(&f.id) && !store.hides(area, &f.id)).cloned().collect();
+        if self.checking.is_some() || shown.is_empty() {
+            return None;
+        }
+        let open = self.skipped_open;
+        let button = div()
+            .id("skipped")
+            .h(u(30.))
+            .flex()
+            .items_center()
+            .gap(u(5.))
+            .cursor_pointer()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(ACCENT_TEXT))
+            .child(if shown.len() == 1 { "1 source skipped".to_string() } else { format!("{} sources skipped", shown.len()) })
+            .child(
+                gpui::svg()
+                    .path("icons/chevron.svg")
+                    .flex_none()
+                    .size(u(12.))
+                    .text_color(rgb(ACCENT_TEXT))
+                    .when(open, |d| d.with_transformation(gpui::Transformation::rotate(gpui::radians(std::f32::consts::PI)))),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                // The click that closes it lands here too
+                let just_closed = this.skipped_closed.is_some_and(|t| t.elapsed() < Duration::from_millis(300));
+                this.skipped_open = !this.skipped_open && !just_closed;
+                cx.notify();
+            }));
+        let rows: Vec<_> = shown
+            .into_iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let (id, name, error, left) = (f.id.clone(), f.name.clone(), f.error.clone(), f.left.len());
+                let again = crate::catalog::small_button(("skipped-again", i), "Try again", true).on_click(cx.listener(move |this, _, _, cx| {
+                    this.skipped_open = false;
+                    this.check_for_updates(Some(f.clone()), cx);
+                }));
+                let pause = crate::catalog::small_button(("skipped-pause", i), format!("Pause {name}"), false).on_click(cx.listener(move |this, _, _, cx| {
+                    this.skipped_open = false;
+                    this.store.update(cx, |s, cx| s.edit_prefs(cx, |p| crate::store::flip(&mut p.paused_sources, id.clone())));
+                }));
+                div()
+                    .px(u(18.))
+                    .py(u(16.))
+                    .when(i > 0, |d| d.border_t_1().border_color(rgb(RULE)))
+                    .child(div().text_size(u(14.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(format!("{name} was skipped")))
+                    .child(div().mt(u(4.)).text_color(rgb(crate::BODY)).child(format!("It failed three times in a row, so Nano left it for next time. {left} series weren’t checked.")))
+                    .child(div().mt(u(10.)).px(u(10.)).py(u(8.)).rounded(u(6.)).bg(rgb(crate::theme::BG)).font_family(crate::fonts::mono()).text_size(u(12.)).text_color(rgb(MUTED)).child(error))
+                    .child(div().mt(u(14.)).flex().flex_wrap().gap(u(8.)).child(again).child(pause))
+            })
+            .collect();
+        let panel = div()
+            .id("skipped-menu")
+            .w(u(340.))
+            .max_h(u(420.))
+            .overflow_y_scroll()
+            .rounded(u(10.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(SURFACE))
+            .shadow_lg()
+            .occlude()
+            .children(rows)
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.skipped_open = false;
+                this.skipped_closed = Some(Instant::now());
+                cx.notify();
+            }));
+        // Kept in the window when it's narrow
+        let panel = gpui::anchored().anchor(gpui::Anchor::TopRight).snap_to_window_with_margin(u(8.)).child(panel);
+        let note = div().relative().child(button).when(open, |d| d.child(div().absolute().top(u(38.)).right_0().child(gpui::deferred(panel).with_priority(1))));
+        Some(div().flex().items_center().gap(u(8.)).child(div().text_color(rgb(FAINT)).child("·")).child(note).into_any_element())
+    }
+
     /// The page title, with the check for new chapters on the right.
     fn title(&self, title: &str, note: String, cx: &mut Context<Self>) -> AnyElement {
         let last = self.store.read(cx).prefs().last_chapter_check;
@@ -508,22 +671,32 @@ impl Library {
         let button = crate::catalog::small_button("check-chapters", "Check for new chapters", false)
             .text_color(rgb(TEXT))
             .when(busy, |d| d.opacity(0.45).cursor_default())
-            .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(cx)));
+            .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(None, cx)));
         let check = div()
             .flex_none()
+            .max_w_full()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(u(14.))
             .text_size(u(13.))
-            .child(div().flex().items_center().gap(u(8.)).text_color(rgb(color)).children(self.checking.map(|(done, total)| ring(done as f32 / total as f32))).child(status))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(8.))
+                    .child(div().flex().items_center().gap(u(8.)).text_color(rgb(color)).children(self.checking.map(|(done, total)| ring(done as f32 / total as f32))).child(status))
+                    .children(self.skipped_note(cx)),
+            )
             .child(button);
         div()
             .px(u(PAD))
             .pt(u(32.))
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_4()
-            .child(div().flex_1().min_w_0().child(heading(title, note)))
+            .child(div().flex_1().min_w(u(160.)).child(heading(title, note)))
             .when(self.library_len > 0, |d| d.child(check))
             .into_any_element()
     }
@@ -567,6 +740,26 @@ impl Library {
         crate::menu::show(source, s.manga.clone(), None, at, cx);
     }
 
+    /// The menu for a card or line, which can start selecting
+    fn card_menu(&self, ix: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.picks.on {
+            return;
+        }
+        let s = &self.series[ix];
+        let source = self.registry.read(cx).source_or_saved(&s.source, &s.source_name);
+        crate::menu::show_with_select(source, s.manga.clone(), at, cx);
+    }
+
+    /// Opens a series, or picks it while selecting
+    fn click(&mut self, ix: usize, ev: &ClickEvent, cx: &mut Context<Self>) {
+        let keys = ev.modifiers();
+        if self.picks.on || keys.shift || keys.secondary(cx) {
+            self.pick(ix, keys.shift, cx);
+        } else {
+            self.open(ix, cx);
+        }
+    }
+
     fn cover_of(&mut self, ix: usize, cx: &mut Context<Self>) -> Option<Arc<gpui::RenderImage>> {
         let s = &self.series[ix];
         let source = self.registry.read(cx).source(&s.source);
@@ -577,9 +770,9 @@ impl Library {
     fn item(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         match self.items.get(ix).copied() {
             Some(Item::Heading) => {
-                // Counts follow the picked category
+                // Counts follow the picked categories
                 let (series, new) = (0..self.library_len)
-                    .filter(|&i| self.category.is_none_or(|c| self.series[i].categories.contains(&c)))
+                    .filter(|&i| self.cats.fit(&self.series[i].categories))
                     .fold((0, 0), |(series, new), i| (series + 1, new + self.stats[i].unread));
                 if self.updates_page {
                     return self.title("Updates", format!("{} NEW IN YOUR LIBRARY", self.fresh_total), cx);
@@ -626,6 +819,7 @@ impl Library {
                 let cards: Vec<AnyElement> = (start..end).map(|i| { let card = div().w(u(w)).child(self.drop_card(i, cx)); self.drop_flow.card(i, slot, card).into_any_element() }).collect();
                 div().w_full().px(u(PAD)).pb(u(12.)).flex().gap(u(12.)).children(cards).into_any_element()
             }
+            Some(Item::Foot) => div().h(u(bar_room())).into_any_element(),
             None => div().into_any_element(),
         }
     }
@@ -763,7 +957,7 @@ impl Library {
             })
             .collect();
 
-        let undo_count = self.undo_count;
+        let (undo_count, picking) = (self.undo_count, self.picks.on);
 
         div()
             .w_full()
@@ -773,11 +967,12 @@ impl Library {
             .flex_col()
             .gap(u(14.))
             .when(!cards.is_empty(), |d| {
-                d.child(Self::section_title("CONTINUE READING"))
+                d.child(div().when(picking, |d| d.opacity(0.4)).child(Self::section_title("CONTINUE READING")))
                     .child(
                         div()
                             .w_full()
                             .relative()
+                            .when(picking, |d| d.opacity(0.4))
                             .flex()
                             .flex_row()
                             .group("continue-reading")
@@ -817,6 +1012,8 @@ impl Library {
                                     }),
                                 )
                             )
+                            // Not part of a selection, so it can't be clicked
+                            .when(picking, |d| d.child(div().absolute().inset_0().block_mouse_except_scroll()))
                         )
             })
             .when(undo_count > 0, |d| {
@@ -829,155 +1026,10 @@ impl Library {
             .into_any_element()
     }
 
-    pub fn dial_open(&self, cx: &App) -> bool {
-        self.dial.read(cx).is_open()
-    }
-
-    fn controls(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let sort = (self.direction_button(cx).into_any_element(), self.sort_menu(cx));
-        div()
-            .w_full()
-            .px(u(PAD))
-            .pt(u(36.))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(u(10.))
-            .child(if self.shelves.is_empty() {
-                Self::section_title("EVERYTHING").into_any_element()
-            } else {
-                if let Some((labels, at)) = self.dial_labels.take() {
-                    self.dial.update(cx, |d, _| d.set(labels, at));
-                }
-                self.dial.clone().into_any_element()
-            })
-            .child(self.filter_switch.render("filter", cx.listener(|this, i: &usize, _, cx| {
-                this.filter_switch.pick(*i);
-                this.filter = [Filter::All, Filter::New, Filter::Done][*i];
-                this.relayout = true;
-                cx.notify();
-            })))
-            .child(
-                self.flow.piece(crate::flow::PIECE, div().ml_auto().flex().flex_wrap().gap(u(10.)).child(div().flex().gap(u(6.)).child(sort.0).child(sort.1)).child(self.layout_switch.render("layout", cx.listener(|this, i: &usize, _, cx| {
-                    this.layout_switch.pick(*i);
-                    this.as_list = *i == 1;
-                    this.relayout = true;
-                    cx.notify();
-                })))),
-            )
-            .into_any_element()
-    }
-
-    fn direction_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("sort-direction")
-            .h(u(40.))
-            .w(u(130.))
-            .flex_none()
-            .rounded(u(20.))
-            .border_1()
-            .border_color(rgb(LINE))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(crate::theme::ROW)))
-            .text_size(u(13.))
-            .text_color(rgb(crate::BODY))
-            .child(self.sort.directions()[usize::from(self.reversed)])
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.reversed = !this.reversed;
-                this.relayout = true;
-                cx.notify();
-            }))
-    }
-
-    fn sort_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.sort_open;
-        let button = div()
-            .id("sort")
-            .h(u(40.))
-            .w(u(146.))
-            .px(u(16.))
-            .rounded(u(20.))
-            .border_1()
-            .border_color(rgb(LINE))
-            .flex()
-            .items_center()
-            .gap(u(8.))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(crate::theme::ROW)))
-            .child(div().flex_1().min_w_0().truncate().text_size(u(13.)).text_color(rgb(crate::BODY)).child(self.sort.label()))
-            .child(
-                gpui::svg()
-                    .path("icons/chevron.svg")
-                    .flex_none()
-                    .size(u(14.))
-                    .text_color(rgb(MUTED))
-                    .when(open, |d| d.with_transformation(gpui::Transformation::rotate(gpui::radians(std::f32::consts::PI)))),
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                // The click that closes the menu also lands on the button, so don't reopen it.
-                let just_closed = this.sort_closed.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(300));
-                this.sort_open = !this.sort_open && !just_closed;
-                cx.notify();
-            }));
-        let current = self.sort;
-        let items = Sort::ALL.map(|sort| {
-            let on = sort == current;
-            div()
-                .id(sort.label())
-                .px(u(12.))
-                .py(u(8.))
-                .rounded(u(7.))
-                .text_size(u(13.))
-                .cursor_pointer()
-                .text_color(rgb(if on { ACCENT_TEXT } else { crate::BODY }))
-                .when(on, |d| d.bg(rgb(crate::HOVER)))
-                .hover(|d| d.bg(rgb(crate::HOVER)).text_color(rgb(if on { ACCENT_TEXT } else { TEXT })))
-                .child(sort.label())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    // A different sort starts in its normal order
-                    this.reversed &= this.sort == sort;
-                    this.sort = sort;
-                    this.sort_open = false;
-                    this.relayout = true;
-                    cx.notify();
-                }))
-        });
-        let panel = div()
-            .id("sort-menu")
-            .mt(u(6.))
-            .w(u(146.))
-            .p(u(5.))
-            .rounded(u(10.))
-            .border_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(SURFACE))
-            .shadow_lg()
-            .occlude()
-            .children(items)
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.sort_open = false;
-                this.sort_closed = Some(std::time::Instant::now());
-                cx.notify();
-            }));
-        // Drawn after the cards so it sits on top of them.
-        div()
-            .flex_none()
-            .relative()
-            .child(button)
-            .when(open, |d| {
-                let panel = panel.absolute().left_0().with_animation("sort-in", gpui::Animation::new(std::time::Duration::from_millis(140)).with_easing(gpui::ease_out_quint()), |d, t| {
-                    d.opacity(t).top(u(40. - 6. * (1. - t)))
-                });
-                d.child(gpui::deferred(panel).with_priority(1))
-            })
-            .into_any_element()
-    }
-
     fn line(&mut self, row: usize, cx: &mut Context<Self>) -> AnyElement {
         let i = self.shown[row];
+        // Keeps the first cover as far down as in the grid
+        let above = if row == 0 { 16. } else { 0. };
         let image = self.cover_of(i, cx);
         let badge_on = self.store.read(cx).prefs().download_badge;
         let on_disk = self.downloads_of(i, cx);
@@ -985,6 +1037,7 @@ impl Library {
         let chapter = s.progress.as_ref().map_or_else(|| format!("{} chapters", s.chapters.len()), |p| p.chapter_name.clone());
         let when = s.progress.as_ref().map_or(String::new(), |p| ago(p.at, now_ms()));
         let (count, word) = self.count_of(i);
+        let picked = self.is_picked(i);
         let row = div()
             .id(("line", i))
             .px(u(6.))
@@ -996,6 +1049,8 @@ impl Library {
             .border_color(rgb(RULE))
             .cursor_pointer()
             .hover(|d| d.bg(rgb(crate::theme::ROW)))
+            .when(picked, |d| d.bg(rgb(crate::theme::ROW)))
+            .children(self.picks.on.then(|| select::circle(picked, false)))
             .child(div().flex_none().child(cover(image, "", 40., 56., 0)))
             .child(
                 div()
@@ -1021,9 +1076,9 @@ impl Library {
                     .text_color(rgb(ACCENT_TEXT))
                     .map(|d| if count > 0 { d.child(format!("{count} {word}")) } else { d.child(crate::check(16., ACCENT_TEXT)) }),
             )
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.menu(i, ev.position, cx)))
-            .on_click(cx.listener(move |this, _, _, cx| this.open(i, cx)));
-        div().w_full().px(u(PAD)).child(row).into_any_element()
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.card_menu(i, ev.position, cx)))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.click(i, ev, cx)));
+        div().w_full().px(u(PAD)).pt(u(above)).child(row).into_any_element()
     }
 
     /// The number a card shows follows the sort.
@@ -1056,8 +1111,10 @@ impl Library {
         let title = s.title().to_string();
         let label = cover_label(&st, s.manga["status"].as_i64());
         let p = self.store.read(cx).prefs();
-        let (dim, badge) = (st.caught_up && !p.hide_cover_dim, if p.hide_cover_count { 0 } else { count });
-        let shown = label.filter(|_| !p.hide_cover_labels);
+        let (picking, picked) = (self.picks.on, self.is_picked(i));
+        let (dim, badge) = (st.caught_up && !p.hide_cover_dim && !picked, if p.hide_cover_count { 0 } else { count });
+        // The circle takes the label's corner
+        let shown = label.filter(|_| !p.hide_cover_labels && !picking);
         let sub = match count {
             _ if st.caught_up => format!("{} · {}", label.unwrap_or_default(), s.source_name),
             0 => s.source_name.clone(),
@@ -1070,11 +1127,17 @@ impl Library {
             .flex_col()
             .gap_2()
             .cursor_pointer()
-            .child(card_cover(cover_with_downloads(image, &title, self.drawn_w, self.drawn_w * CARD_H / CARD_W, badge, on_disk), &st, shown, dim))
+            .child(
+                div()
+                    .relative()
+                    .child(card_cover(cover_with_downloads(image, &title, self.drawn_w, self.drawn_w * CARD_H / CARD_W, badge, on_disk), &st, shown, dim))
+                    .when(picked, |d| d.child(div().absolute().top(u(-4.)).bottom(u(-4.)).left(u(-4.)).right(u(-4.)).rounded(u(8.)).border_2().border_color(rgb(ACCENT))))
+                    .when(picking, |d| d.child(select::circle(picked, true).absolute().top(u(8.)).left(u(8.)))),
+            )
             .child(div().text_size(u(13.5)).font_weight(FontWeight::MEDIUM).truncate().child(title))
             .child(div().mt(u(-5.)).text_size(u(12.)).text_color(rgb(FAINT)).truncate().child(sub))
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.menu(i, ev.position, cx)))
-            .on_click(cx.listener(move |this, _, _, cx| this.open(i, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.card_menu(i, ev.position, cx)))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.click(i, ev, cx)))
             .into_any_element()
     }
 
@@ -1251,6 +1314,7 @@ impl Render for Library {
         let undo_count = self.store.read(cx).history_undo().len();
         self.undo_count = undo_count;
         let data_key = (self.data_gen, self.updates_page);
+        let same_view = self.built_view == Some((self.cats.clone(), self.filter, self.sort, self.reversed));
         let disk = crate::downloads::disk_gen();
         if self.disk_seen != disk {
             self.disk_seen = disk;
@@ -1270,12 +1334,12 @@ impl Render for Library {
             }).unzip();
             self.library_len = self.series.len();
             self.shelves = store.categories().into_iter().filter(|c| !store.hides_category(c.id)).collect();
-            if self.category.is_some_and(|id| !self.shelves.iter().any(|c| c.id == id)) {
-                self.category = None;
+            for cats in [&mut self.cats, &mut self.shelf_cats] {
+                cats.ids.retain(|id| self.shelves.iter().any(|c| c.id == *id));
             }
             let reading: Vec<Series> = store.history().into_iter()
                 .filter(|s| !store.hides_series(crate::store::Area::History, s))
-                .filter(|s| self.category.is_none_or(|c| s.categories.contains(&c)))
+                .filter(|s| self.shelf_cats.fit(&s.categories))
                 .take(CONTINUE_READING_SIZE)
                 .cloned()
                 .map(|mut s| {
@@ -1330,18 +1394,10 @@ impl Render for Library {
             self.built_data = Some(data_key);
             self.built_view = None;
         }
-        let view_key = (self.category, self.filter, self.sort, self.reversed);
-        if self.built_view != Some(view_key) {
-            let labels: Vec<String> = std::iter::once("All".to_string()).chain(self.shelves.iter().map(|c| c.name.clone())).collect();
-            let at = self.category.and_then(|id| self.shelves.iter().position(|c| c.id == id)).map_or(0, |p| p + 1);
-            self.dial_labels = Some((labels, at));
+        let view_key = Some((self.cats.clone(), self.filter, self.sort, self.reversed));
+        if self.built_view != view_key {
             let mut shown: Vec<usize> = (0..self.library_len)
-                .filter(|&i| self.category.is_none_or(|o| self.series[i].categories.contains(&o)))
-                .filter(|&i| match self.filter {
-                    Filter::All => true,
-                    Filter::New => self.stats[i].unread > 0,
-                    Filter::Done => self.stats[i].caught_up,
-                })
+                .filter(|&i| self.cats.fit(&self.series[i].categories) && self.passes(i, self.filter, cx))
                 .collect();
             let latest = |i: usize| self.series[i].chapters.iter().filter_map(|c| c["dateUpload"].as_i64()).max().unwrap_or(0);
             match self.sort {
@@ -1360,7 +1416,8 @@ impl Render for Library {
                 }
             }
             self.shown = shown;
-            self.built_view = Some(view_key);
+            self.keep_shown_picks();
+            self.built_view = view_key;
         }
 
         let mut items = vec![Item::Heading];
@@ -1403,6 +1460,9 @@ impl Render for Library {
                 } else {
                     items.extend((0..self.shown.len().div_ceil(self.cols)).map(Item::Row));
                 }
+                if self.picks.on {
+                    items.push(Item::Foot);
+                }
             }
         }
         let keep = items.iter().position(|i| matches!(i, Item::Controls)).map_or(0, |c| c + 1);
@@ -1439,10 +1499,16 @@ impl Render for Library {
         // Swap only what follows the controls, so changing them keeps your scroll position.
         let old = self.list.item_count();
         if self.relayout || items.len() != old {
+            let top = self.list.logical_scroll_top();
+            let stay = same_view && !self.relayout;
             self.relayout = false;
             if keep == self.kept && keep <= old {
                 self.list.splice(keep..old, items.len() - keep);
                 self.list.clone().with_uniform_item_height(tall);
+                // Rows came or went in the same view, so stay put
+                if stay {
+                    self.list.scroll_to(top);
+                }
             } else {
                 self.list.reset_with_uniform_height(items.len(), tall);
             }
@@ -1483,18 +1549,39 @@ impl Render for Library {
             let cards = before.into_iter().map(|i| (i, self.card(self.shown[i], cx))).collect();
             self.flow.leaving(cards).map(IntoElement::into_any_element)
         };
+        let bar = self.bar(cx);
         let this = cx.entity();
         div().size_full().pb(u(24.)).child(
             div().relative().h_full().w(px(width) + crate::flow::spill()).child(list(self.list.clone(), move |ix, _window, cx| {
                 let item = this.update(cx, |this, cx| this.item(ix, cx));
                 div().w(px(width)).child(item).into_any_element()
-            }).size_full()).children(leaving),
+            }).size_full()).children(leaving).children(bar),
         ).child(crate::scrollbar((self.list.clone(), tall)))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_source_is_skipped_after_three_failures_in_a_row() {
+        use super::Failing;
+        let mut all = vec![];
+        let note = |all: &mut Vec<Failing>, url: &str, error: Option<&str>| Failing::note(all, "1", "Kagane", url, error);
+        note(&mut all, "a", Some("Timed out"));
+        note(&mut all, "b", Some("Timed out"));
+        note(&mut all, "c", None);
+        note(&mut all, "d", Some("Timed out"));
+        note(&mut all, "e", Some("HTTP error 404"));
+        note(&mut all, "f", Some("Timed out"));
+        note(&mut all, "g", Some("Timed out"));
+        assert!(!Failing::skips(&mut all, "1", "h"), "an answer starts the count again");
+        note(&mut all, "h", Some("HTTP error 500"));
+        assert!(Failing::skips(&mut all, "1", "i"));
+        assert!(!Failing::skips(&mut all, "2", "j"), "other sources carry on");
+        assert_eq!(all[0].left, ["a", "b", "d", "f", "g", "h", "i"]);
+        assert_eq!(all[0].error, "HTTP error 500");
+    }
+
     #[test]
     fn only_completed_series_are_finished() {
         let done = crate::store::Stats { caught_up: true, read_fraction: Some(1.), ..Default::default() };

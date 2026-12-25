@@ -73,6 +73,12 @@ pub struct Series {
     pub history_cleared_at: i64,
     #[serde(default)]
     pub chapter_progress: std::collections::BTreeMap<String, ChapterProgress>,
+    /// Set by zooming in the reader, over the default
+    #[serde(default)]
+    pub reader_zoom: Option<f32>,
+    /// Always or never download new chapters
+    #[serde(default)]
+    pub auto_download: Option<bool>,
 }
 
 /// A series on a tracker. Mihon's BackupTracking fields, so sync carries them unchanged.
@@ -170,6 +176,8 @@ impl Series {
             independent_chapters: true,
             history_cleared_at: 0,
             chapter_progress: Default::default(),
+            reader_zoom: None,
+            auto_download: None,
         }
     }
 
@@ -535,6 +543,8 @@ fn join(s: &mut Series, other: &Series, new: &[Value]) {
             s.categories.push(c);
         }
     }
+    s.reader_zoom = s.reader_zoom.or(other.reader_zoom);
+    s.auto_download = s.auto_download.or(other.auto_download);
     if other.in_library && !s.in_library {
         (s.in_library, s.added_at) = (true, other.added_at);
     }
@@ -699,10 +709,18 @@ pub struct Prefs {
     /// Space in px between side-by-side pages (double mode) and stacked pages (vertical mode).
     #[serde(default)]
     pub page_gap: u32,
+    /// Default page zoom, for series without their own
+    #[serde(default)]
+    pub reader_zoom: Option<f32>,
     #[serde(default)]
     pub sidebar_collapsed: bool,
     #[serde(default)]
     pub auto_download: bool,
+    /// Only for series in `auto_categories`
+    #[serde(default)]
+    pub auto_by_category: bool,
+    #[serde(default)]
+    pub auto_categories: Vec<i64>,
     #[serde(default)]
     pub fonts: std::collections::HashMap<String, String>,
     #[serde(default)]
@@ -759,6 +777,14 @@ pub struct Prefs {
     /// When the library was last checked for chapters
     #[serde(default)]
     pub last_chapter_check: i64,
+    /// Only check for chapters from the button
+    #[serde(default)]
+    pub launch_check_off: bool,
+    /// Source and category ids left out of every check
+    #[serde(default)]
+    pub paused_sources: Vec<String>,
+    #[serde(default)]
+    pub paused_categories: Vec<i64>,
     /// Where NSFW sources are hidden.
     #[serde(default)]
     pub nsfw: Nsfw,
@@ -784,10 +810,34 @@ pub struct Prefs {
 
 impl Prefs {
     pub fn toggle_pin(&mut self, pkg: &str) {
-        match self.pinned.iter().position(|p| p == pkg) {
-            Some(i) => _ = self.pinned.remove(i),
-            None => self.pinned.push(pkg.into()),
-        }
+        flip(&mut self.pinned, pkg.into());
+    }
+
+    /// Whether checks for new chapters leave this series out
+    pub fn pauses(&self, s: &Series) -> bool {
+        self.paused_sources.contains(&s.source) || s.categories.iter().any(|c| self.paused_categories.contains(c))
+    }
+
+    /// Whether a series' new chapters download by themselves
+    pub fn downloads(&self, s: &Series) -> bool {
+        s.auto_download.unwrap_or_else(|| self.auto_downloads(&s.categories))
+    }
+
+    /// The same, before the series' own choice
+    pub fn auto_downloads(&self, categories: &[i64]) -> bool {
+        let categories = if categories.is_empty() { &[NO_CATEGORY] } else { categories };
+        self.auto_download && (!self.auto_by_category || categories.iter().any(|c| self.auto_categories.contains(c)))
+    }
+}
+
+/// Stands for series without a category, as real ids start at 1
+pub const NO_CATEGORY: i64 = 0;
+
+/// Adds it, or takes it out if it's there
+pub fn flip<T: PartialEq>(list: &mut Vec<T>, item: T) {
+    match list.iter().position(|i| *i == item) {
+        Some(i) => _ = list.remove(i),
+        None => list.push(item),
     }
 }
 
@@ -877,6 +927,9 @@ struct Data {
     /// Deletions still to send, by uid.
     #[serde(default)]
     deleted_category_uids: Vec<i64>,
+    /// Categories whose new name the server lacks.
+    #[serde(default)]
+    renamed_categories: Vec<i64>,
     /// Tracker sign-ins, by Mihon's tracker id.
     #[serde(default)]
     trackers: std::collections::BTreeMap<i64, crate::track::Login>,
@@ -897,6 +950,8 @@ pub struct Store {
     /// What was just removed from the library, for Undo, and when
     library_undo: Vec<Series>,
     library_undo_at: Instant,
+    group_note: Option<GroupNote>,
+    group_note_at: Instant,
     data: Data,
     saving: bool,
     dirty: bool,
@@ -1096,6 +1151,8 @@ impl Store {
             history_undo_gen: 0,
             library_undo: vec![],
             library_undo_at: Instant::now(),
+            group_note: None,
+            group_note_at: Instant::now(),
             path,
             db: Arc::new(Mutex::new(db)),
             data,
@@ -1112,6 +1169,24 @@ impl Store {
 
     pub fn get(&self, source: &str, url: &str) -> Option<&Series> {
         find_series(&self.data.series, source, url).map(|ix| &self.data.series[ix])
+    }
+
+    /// None puts the series back on the default zoom.
+    pub fn set_reader_zoom(&mut self, source: &str, url: &str, zoom: Option<f32>, cx: &mut Context<Self>) {
+        if let Some(ix) = find_series(&self.data.series, source, url) {
+            self.data.series[ix].reader_zoom = zoom;
+            self.save_soon(cx);
+            cx.notify();
+        }
+    }
+
+    /// None goes back to following Settings.
+    pub fn set_auto_download(&mut self, source: &str, url: &str, choice: Option<bool>, cx: &mut Context<Self>) {
+        if let Some(ix) = find_series(&self.data.series, source, url) {
+            self.data.series[ix].auto_download = choice;
+            self.save_soon(cx);
+            cx.notify();
+        }
     }
 
     /// False when it isn't the same series.
@@ -1185,19 +1260,8 @@ impl Store {
         {
             s.set_progress(p);
         }
-        let after = s.read_number();
         let after_progress = s.progress.clone();
-        if after > before {
-            let now = now_ms();
-            let moved: Vec<usize> = (0..s.tracks.len()).filter(|&i| crate::track::advance(&mut s.tracks[i], after, now)).collect();
-            if !moved.is_empty() {
-                let key = (s.source.clone(), s.url().to_string());
-                for i in moved {
-                    let t = self.data.series[ix].tracks[i].clone();
-                    self.push_track(key.clone(), t, cx);
-                }
-            }
-        }
+        self.advance_tracks(ix, before, cx);
         if after_progress.is_some() && after_progress != before_progress {
             self.history_undo.clear();
         }
@@ -1205,6 +1269,21 @@ impl Store {
         self.save_soon(cx);
         cx.notify();
         out
+    }
+
+    /// Tells the trackers when more has been read than `before`.
+    fn advance_tracks(&mut self, ix: usize, before: f32, cx: &mut Context<Self>) {
+        let s = &mut self.data.series[ix];
+        let after = s.read_number();
+        if after <= before {
+            return;
+        }
+        let now = now_ms();
+        let moved: Vec<Track> = s.tracks.iter_mut().filter_map(|t| crate::track::advance(t, after, now).then(|| t.clone())).collect();
+        let key = (s.source.clone(), s.url().to_string());
+        for t in moved {
+            self.push_track(key.clone(), t, cx);
+        }
     }
 
     pub fn dir(&self) -> std::path::PathBuf {
@@ -1234,17 +1313,85 @@ impl Store {
         &self.library_undo
     }
 
-    pub fn remove_from_library(&mut self, source: &str, url: &str, cx: &mut Context<Self>) {
-        let now = now_ms();
-        let removed = self.edit_series(cx, |series| {
-            let s = find_series(series, source, url).map(|ix| &mut series[ix]).filter(|s| s.in_library)?;
-            let old = s.clone();
-            s.in_library = false;
-            s.added_at = now;
-            Some(old)
+    /// Changes several series at once, by source and url.
+    pub fn edit_group(&mut self, keys: &[(String, String)], cx: &mut Context<Self>, mut f: impl FnMut(&mut Series)) {
+        self.edit_series(cx, |series| {
+            for (source, url) in keys {
+                if let Some(ix) = find_series(series, source, url) {
+                    f(&mut series[ix]);
+                }
+            }
         });
-        let Some(old) = removed else { return };
-        self.library_undo.push(old);
+    }
+
+    /// What was just done to several series.
+    pub fn group_note(&self) -> Option<&GroupNote> {
+        self.group_note.as_ref()
+    }
+
+    pub fn mark_group(&mut self, keys: &[(String, String)], read: bool, cx: &mut Context<Self>) {
+        let mut marked = vec![];
+        self.edit_group(keys, cx, |s| marked.extend(mark_all(s, read)));
+        let how = if read { "read" } else { "unread" };
+        let text = if marked.is_empty() { format!("Nothing to mark as {how}.") } else { format!("Marked {} as {how}.", series_count(marked.len())) };
+        self.show_group_note(text, marked, cx);
+    }
+
+    pub fn show_group_note(&mut self, text: String, marked: Vec<Marked>, cx: &mut Context<Self>) {
+        self.dismiss_group_note(cx);
+        self.library_undo.clear();
+        self.group_note = Some(GroupNote { text, marked });
+        let stamp = Instant::now();
+        self.group_note_at = stamp;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UNDO_FOR).await;
+            let _ = this.update(cx, |s, cx| {
+                if s.group_note_at == stamp {
+                    s.dismiss_group_note(cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn undo_group(&mut self, cx: &mut Context<Self>) {
+        let Some(note) = self.group_note.take() else { return };
+        self.edit_series(cx, |series| {
+            for m in note.marked {
+                if let Some(ix) = find_series(series, &m.source, &m.url) {
+                    m.restore(&mut series[ix]);
+                }
+            }
+        });
+    }
+
+    /// Trackers never go back, so they wait for Undo to go.
+    pub fn dismiss_group_note(&mut self, cx: &mut Context<Self>) {
+        let Some(note) = self.group_note.take() else { return };
+        for m in note.marked {
+            if let Some(ix) = find_series(&self.data.series, &m.source, &m.url) {
+                self.advance_tracks(ix, m.read_number, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn remove_from_library(&mut self, keys: &[(String, String)], cx: &mut Context<Self>) {
+        let now = now_ms();
+        let mut removed = vec![];
+        self.edit_group(keys, cx, |s| {
+            if s.in_library {
+                removed.push(s.clone());
+                s.in_library = false;
+                s.added_at = now;
+            }
+        });
+        if removed.is_empty() {
+            return;
+        }
+        self.dismiss_group_note(cx);
+        self.library_undo.extend(removed);
         let stamp = Instant::now();
         self.library_undo_at = stamp;
         cx.spawn(async move |this, cx| {
@@ -1432,6 +1579,36 @@ impl Store {
         cx.notify();
     }
 
+    pub fn category_name_taken(&self, id: i64, name: &str) -> bool {
+        self.data.categories.iter().any(|c| c.id != id && c.name.eq_ignore_ascii_case(name.trim()))
+    }
+
+    pub fn rename_category(&mut self, id: i64, name: &str, cx: &mut Context<Self>) {
+        if self.set_category_name(id, name) {
+            self.save_soon(cx);
+            cx.notify();
+        }
+    }
+
+    fn set_category_name(&mut self, id: i64, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() || self.category_name_taken(id, name) {
+            return false;
+        }
+        let Some(c) = self.data.categories.iter_mut().find(|c| c.id == id && c.name != name) else { return false };
+        let old = std::mem::replace(&mut c.name, name.into()).to_lowercase();
+        self.data.deleted_categories.retain(|n| *n != name.to_lowercase());
+        // Without a uid the old name would come back
+        if c.uid == 0 && old != name.to_lowercase() {
+            self.data.deleted_categories.push(old);
+        }
+        if !self.data.renamed_categories.contains(&id) {
+            self.data.renamed_categories.push(id);
+        }
+        self.data.categories_changed = true;
+        true
+    }
+
     pub fn remove_category(&mut self, id: i64, cx: &mut Context<Self>) {
         self.drop_category(id);
         self.save_soon(cx);
@@ -1469,6 +1646,9 @@ impl Store {
         }
         // A new category can reuse the number, so forget it here too
         self.data.prefs.nsfw_categories.retain(|i| *i != id);
+        self.data.prefs.paused_categories.retain(|i| *i != id);
+        self.data.prefs.auto_categories.retain(|i| *i != id);
+        self.data.renamed_categories.retain(|i| *i != id);
         if self.data.prefs.start_on == id.to_string() {
             self.data.prefs.start_on.clear();
         }
@@ -1486,6 +1666,8 @@ impl Store {
     pub(crate) fn categories_sent(&mut self, sent: &[Category], deleted: &[i64]) {
         self.data.deleted_category_uids.retain(|u| !deleted.contains(u));
         let now = &self.data.categories;
+        let named = |list: &[Category], id: i64| list.iter().find(|c| c.id == id).map(|c| c.name.clone());
+        self.data.renamed_categories.retain(|id| named(now, *id) != named(sent, *id));
         // Later changes stay marked.
         if now.len() == sent.len() && now.iter().all(|c| sent.iter().any(|s| s.id == c.id && s.order == c.order && s.name == c.name)) {
             self.data.categories_changed = false;
@@ -1536,6 +1718,10 @@ impl Store {
         for (mut c, slot) in server.into_iter().zip(found) {
             if let Some(i) = slot {
                 c.id = local[i].id;
+                // A new name not sent yet beats the server's
+                if self.data.renamed_categories.contains(&c.id) {
+                    c.name = local[i].name.clone();
+                }
                 local[i] = c;
             } else {
                 c.id = next_id;
@@ -1822,6 +2008,57 @@ pub(crate) fn clear_all_progress(series: &mut [Series], at: i64) -> Vec<HistoryE
         .collect()
 }
 
+/// A message about several series. Marks can be undone.
+pub struct GroupNote {
+    pub text: String,
+    pub marked: Vec<Marked>,
+}
+
+/// How a series was before all its chapters were marked.
+pub struct Marked {
+    source: String,
+    url: String,
+    read_number: f32,
+    chapters: Vec<String>,
+    marks: std::collections::BTreeMap<String, bool>,
+    chapter_progress: std::collections::BTreeMap<String, ChapterProgress>,
+}
+
+impl Marked {
+    fn restore(mut self, s: &mut Series) {
+        for url in self.chapters {
+            match self.marks.remove(&url) {
+                Some(read) => _ = s.marks.insert(url.clone(), read),
+                None => _ = s.marks.remove(&url),
+            }
+            if let Some(p) = self.chapter_progress.remove(&url) {
+                s.chapter_progress.entry(url).or_insert(p);
+            }
+        }
+    }
+}
+
+fn mark_all(s: &mut Series, read: bool) -> Option<Marked> {
+    let chapters: Vec<String> = s.visible().iter().map(chapter_url).filter(|u| !u.is_empty()).map(String::from).collect();
+    if chapters.iter().all(|u| s.marks.get(u) == Some(&read) && !s.chapter_progress.contains_key(u)) {
+        return None;
+    }
+    let old = Marked {
+        source: s.source.clone(),
+        url: s.url().to_string(),
+        read_number: s.read_number(),
+        marks: s.marks.clone(),
+        chapter_progress: s.chapter_progress.clone(),
+        chapters,
+    };
+    s.mark(&old.chapters, read);
+    Some(old)
+}
+
+pub fn series_count(n: usize) -> String {
+    if n == 1 { "1 series".into() } else { format!("{n} series") }
+}
+
 pub(crate) fn restore_removed(series: &mut Vec<Series>, removed: Vec<Series>) {
     for mut old in removed {
         match series.iter_mut().find(|s| s.source == old.source && s.url() == old.url()) {
@@ -1932,6 +2169,8 @@ mod tests {
     #[test]
     fn a_renamed_series_stays_one_entry() {
         let mut series = renamed_pair();
+        series[1].reader_zoom = Some(1.5);
+        series[1].auto_download = Some(false);
         assert!(follow_rename(&mut series, "1", "/x1-old", Some("/x1-new"), &listed("new", 6)));
         series.retain(Series::kept);
         assert_eq!(series.len(), 1, "the split entry is joined");
@@ -1941,6 +2180,8 @@ mod tests {
         assert!(s.bookmarks.contains("title/x1-new/31-chapter-3"));
         assert_eq!(s.progress.as_ref().map(|p| p.chapter_url.as_str()), Some("title/x1-new/50-chapter-5"));
         assert_eq!(s.chapter_progress["title/x1-new/40-chapter-4"].page, 2);
+        assert_eq!(s.reader_zoom, Some(1.5));
+        assert_eq!(s.auto_download, Some(false));
         assert!(s.chapters.iter().all(|c| chapter_url(c).starts_with("title/x1-new/")), "known chapters aren't new again");
         assert_eq!(find_series(&series, "1", "/x1-new"), Some(0));
         assert_eq!(find_series(&series, "2", "/x1-new"), None);
@@ -2103,6 +2344,43 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_source_or_category_leaves_its_series_out() {
+        let mut p = Prefs::default();
+        let mut s = Series::new("1".into(), "S".into(), Value::Null);
+        s.categories = vec![2, 3];
+        assert!(!p.pauses(&s));
+        flip(&mut p.paused_sources, "1".into());
+        assert!(p.pauses(&s));
+        flip(&mut p.paused_sources, "1".into());
+        assert!(!p.pauses(&s));
+        // One paused category is enough
+        flip(&mut p.paused_categories, 3);
+        assert!(p.pauses(&s));
+    }
+
+    #[test]
+    fn new_chapters_download_for_the_chosen_series_only() {
+        let mut p = Prefs { auto_download: true, ..Default::default() };
+        let mut s = Series::new("1".into(), "S".into(), Value::Null);
+        s.categories = vec![2, 3];
+        assert!(p.downloads(&s), "all series");
+        p.auto_by_category = true;
+        assert!(!p.downloads(&s), "none chosen yet");
+        p.auto_categories = vec![3];
+        assert!(p.downloads(&s), "one chosen category is enough");
+        s.auto_download = Some(false);
+        assert!(!p.downloads(&s), "never wins");
+        s = Series { auto_download: None, categories: vec![], ..s };
+        assert!(!p.downloads(&s));
+        p.auto_categories.push(NO_CATEGORY);
+        assert!(p.downloads(&s));
+        p.auto_download = false;
+        assert!(!p.downloads(&s));
+        s.auto_download = Some(true);
+        assert!(p.downloads(&s), "always wins");
+    }
+
+    #[test]
     fn deleting_a_category_clears_its_nsfw_mark() {
         let mut store = Store::load(std::env::temp_dir().join("nano-no-such-library.json"));
         let cat = |name: &str, order: i64| Category {
@@ -2116,9 +2394,13 @@ mod tests {
         };
         store.data.categories = vec![cat("Reading", 1), cat("Spicy", 2)];
         store.data.prefs.nsfw_categories = vec![2];
+        store.data.prefs.paused_categories = vec![2];
+        store.data.prefs.auto_categories = vec![2];
         store.data.prefs.start_on = "2".into();
         store.drop_category(2);
         assert!(store.data.prefs.nsfw_categories.is_empty());
+        assert!(store.data.prefs.paused_categories.is_empty());
+        assert!(store.data.prefs.auto_categories.is_empty());
         assert!(store.data.prefs.start_on.is_empty());
         // The next category gets number 2 again and starts unmarked.
         let order = store
@@ -2226,6 +2508,51 @@ mod tests {
         let names: Vec<_> = store.data.categories.iter().map(|c| (c.id, c.name.as_str(), c.uid)).collect();
         assert_eq!(names, [(1, "Now reading", 11), (2, "Done", 22)]);
         assert!(!store.categories_changed());
+    }
+
+    #[test]
+    fn a_rename_here_goes_up_and_the_old_name_does_not_come_back() {
+        let mut store = two_categories();
+        assert!(store.set_category_name(1, " Now reading "));
+        assert!(store.categories_changed());
+        // The server's older copy arrives first, with a newer version
+        store.take_categories(vec![cat(0, "Reading", 1, 11, 4), cat(0, "Done", 2, 22, 1)], None);
+        let sent = store.categories();
+        assert_eq!((sent.len(), sent[0].id, sent[0].name.as_str(), sent[0].version), (2, 1, "Now reading", 4));
+        assert!(store.categories_changed());
+        // Renamed again while that was on its way
+        assert!(store.set_category_name(1, "Current"));
+        store.categories_sent(&sent, &[]);
+        store.take_categories(vec![cat(0, "Now reading", 1, 11, 5), cat(0, "Done", 2, 22, 1)], Some(&sent));
+        assert_eq!(store.categories()[0].name, "Current");
+        assert!(store.categories_changed(), "the second name still has to go");
+        // Once sent, the phone can rename it
+        let sent = store.categories();
+        store.categories_sent(&sent, &[]);
+        assert!(!store.categories_changed());
+        store.take_categories(vec![cat(0, "Phone's", 1, 11, 7), cat(0, "Done", 2, 22, 1)], Some(&sent));
+        assert_eq!(store.categories()[0].name, "Phone's");
+    }
+
+    #[test]
+    fn a_rename_needs_a_new_name_nobody_else_has() {
+        let mut store = two_categories();
+        for name in ["", "  ", "Reading", "done"] {
+            assert!(!store.set_category_name(1, name), "{name:?}");
+        }
+        assert!(!store.categories_changed());
+        assert!(store.set_category_name(1, "reading"), "only the capitals");
+    }
+
+    #[test]
+    fn renaming_a_category_without_a_uid_leaves_one() {
+        let mut store = two_categories();
+        store.data.categories[0].uid = 0;
+        assert!(store.set_category_name(1, "Now"));
+        store.take_categories(vec![cat(0, "Reading", 1, 0, 1), cat(0, "Done", 2, 22, 1)], None);
+        let mut names: Vec<_> = store.categories().into_iter().map(|c| c.name).collect();
+        names.sort();
+        assert_eq!(names, ["Done", "Now"]);
     }
 
     #[test]
@@ -2772,6 +3099,28 @@ fn undoing_a_removal_brings_the_series_back_and_resends_it() {
     let mut dropped = vec![];
     restore_removed(&mut dropped, vec![old]);
     assert!(dropped[0].in_library && crate::sync::unsent(&dropped[0]));
+}
+
+#[cfg(test)]
+#[test]
+fn undoing_a_group_mark_brings_back_what_was_read() {
+    let chapter = |n: i64| serde_json::json!({ "url": format!("/c{n}"), "name": format!("Chapter {n}"), "chapterNumber": n });
+    let mut s = Series::new("1".into(), "S".into(), serde_json::json!({ "url": "/m" }));
+    s.chapters = Arc::new(vec![chapter(3), chapter(2), chapter(1)]);
+    s.scanlators_chosen = true;
+    s.mark(&["/c1".into()], true);
+    s.set_progress(Progress { chapter_url: "/c2".into(), chapter_name: "Chapter 2".into(), page: 4, pages: 10, at: 5 });
+    let (marks, pages) = (s.marks.clone(), s.chapter_progress.clone());
+
+    let old = mark_all(&mut s, true).unwrap();
+    assert!(s.stats().caught_up && old.read_number < s.read_number());
+    // Nothing left to mark, so nothing to undo
+    assert!(mark_all(&mut s, true).is_none());
+    old.restore(&mut s);
+    assert_eq!((&s.marks, s.chapter_progress == pages), (&marks, true));
+
+    mark_all(&mut s, false).unwrap().restore(&mut s);
+    assert_eq!(s.marks, marks);
 }
 
 #[cfg(test)]

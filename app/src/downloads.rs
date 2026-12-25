@@ -353,9 +353,10 @@ impl Downloads {
         self.queue.iter().any(|j| j.source.id == source_id && j.title == title)
     }
     pub fn enqueue(&mut self, jobs: Vec<Job>, cx: &mut Context<Self>) {
+        let mut waiting: HashSet<String> = self.queue.iter().map(Job::url).collect();
         for job in jobs {
             let url = job.url();
-            if self.queue.iter().any(|j| j.url() == url) {
+            if !waiting.insert(url.clone()) {
                 continue;
             }
             self.states.insert(url, State::Queued);

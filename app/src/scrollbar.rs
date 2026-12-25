@@ -43,6 +43,24 @@ impl Scrolls for ScrollHandle {
     }
 }
 
+/// A bar this far in from the right, clear of a fixed panel
+impl Scrolls for (ScrollHandle, Pixels) {
+    fn view(&self) -> Bounds<Pixels> {
+        let mut view = self.0.view();
+        view.size.width -= self.1;
+        view
+    }
+    fn max(&self) -> Pixels {
+        self.0.max()
+    }
+    fn at(&self) -> Pixels {
+        self.0.at()
+    }
+    fn go(&self, y: Pixels) {
+        self.0.go(y);
+    }
+}
+
 impl Scrolls for UniformListScrollHandle {
     fn view(&self) -> Bounds<Pixels> {
         self.0.borrow().base_handle.view()

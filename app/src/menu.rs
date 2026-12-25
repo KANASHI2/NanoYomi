@@ -21,7 +21,12 @@ struct Target {
     manga: Value,
     /// The chapters on disk, when it was opened from Downloaded
     local: Option<Vec<Value>>,
+    /// Whether the menu offers Select
+    select: bool,
 }
+
+/// Starts selecting in the library with this series
+pub struct Select(pub String, pub String);
 
 impl Target {
     fn url(&self) -> &str {
@@ -45,6 +50,7 @@ pub struct SeriesMenu {
 impl EventEmitter<OpenManga> for SeriesMenu {}
 impl EventEmitter<OpenSaved> for SeriesMenu {}
 impl EventEmitter<Resume> for SeriesMenu {}
+impl EventEmitter<Select> for SeriesMenu {}
 
 struct Shared(Entity<SeriesMenu>);
 impl Global for Shared {}
@@ -65,8 +71,16 @@ pub fn init(store: Entity<Store>, cx: &mut App) -> Entity<SeriesMenu> {
 }
 
 pub fn show(source: Source, manga: Value, local: Option<Vec<Value>>, at: Point<Pixels>, cx: &mut App) {
+    open(Target { source, manga, local, select: false }, at, cx);
+}
+
+pub fn show_with_select(source: Source, manga: Value, at: Point<Pixels>, cx: &mut App) {
+    open(Target { source, manga, local: None, select: true }, at, cx);
+}
+
+fn open(target: Target, at: Point<Pixels>, cx: &mut App) {
     cx.global::<Shared>().0.clone().update(cx, |m, cx| {
-        m.open = Some((Target { source, manga, local }, at));
+        m.open = Some((target, at));
         m.menu_categories = false;
         m.confirm_delete = false;
         m.categories_scroll = ScrollHandle::new();
@@ -189,16 +203,17 @@ fn measure(into: Rc<Cell<Bounds<Pixels>>>) -> impl IntoElement {
 }
 
 impl SeriesMenu {
-    /// Offers to undo a removal from the library
+    /// Says what changed in the library, with Undo
     fn undo_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let store = self.store.read(cx);
-        let message = match store.library_undo() {
-            [] => return None,
-            [one] => format!("Removed {} from library.", one.title()),
-            many => format!("Removed {} series from library.", many.len()),
+        let (message, can_undo) = match (store.group_note(), store.library_undo()) {
+            (Some(note), _) => (note.text.clone(), !note.marked.is_empty()),
+            (_, []) => return None,
+            (_, [one]) => (format!("Removed {} from library.", one.title()), true),
+            (_, many) => (format!("Removed {} series from library.", many.len()), true),
         };
-        // Stays clear of the update notice in the same corner
-        let bottom = if crate::update::pending(store).is_some() { 76. } else { 24. };
+        // Stays clear of the update notice and the selection bar
+        let bottom = crate::library::bar_room() + if crate::update::pending(store).is_some() { 76. } else { 24. };
         let (undo, dismiss) = (self.store.clone(), self.store.clone());
         Some(
             div()
@@ -220,10 +235,12 @@ impl SeriesMenu {
                 .bg(rgb(SURFACE))
                 .shadow_lg()
                 .child(div().min_w_0().truncate().text_size(u(13.)).text_color(rgb(crate::BODY)).child(message))
-                .child(crate::catalog::small_button("library-undo-button", "Undo", true).on_click(move |_, _, cx| {
-                    undo.update(cx, |s, cx| s.undo_library_removal(cx));
-                    crate::sync::run(undo.clone(), cx);
-                }))
+                .when(can_undo, |d| {
+                    d.child(crate::catalog::small_button("library-undo-button", "Undo", true).on_click(move |_, _, cx| {
+                        undo.update(cx, |s, cx| if s.group_note().is_some() { s.undo_group(cx) } else { s.undo_library_removal(cx) });
+                        crate::sync::run(undo.clone(), cx);
+                    }))
+                })
                 .child(
                     div()
                         .id("library-undo-dismiss")
@@ -237,7 +254,12 @@ impl SeriesMenu {
                         .text_color(rgb(MUTED))
                         .hover(|s| s.bg(rgb(crate::HOVER)).text_color(rgb(crate::TEXT)))
                         .child(gpui::svg().path("icons/win-close.svg").size(u(12.)).text_color(rgb(MUTED)))
-                        .on_click(move |_, _, cx| dismiss.update(cx, |s, cx| s.dismiss_library_undo(cx))),
+                        .on_click(move |_, _, cx| {
+                            dismiss.update(cx, |s, cx| {
+                                s.dismiss_group_note(cx);
+                                s.dismiss_library_undo(cx);
+                            })
+                        }),
                 )
                 .into_any_element(),
         )
@@ -353,6 +375,13 @@ impl SeriesMenu {
                 d.child(item("resume", if started { "Continue reading" } else { "Start reading" }).on_click(cx.listener(|this, _, _, cx| this.resume(cx))))
             })
             .child(item("open", "Open series").on_click(cx.listener(|this, _, _, cx| this.open_series(cx))))
+            .when(t.select, |d| {
+                d.child(item("select", "Select").on_click(cx.listener(|this, _, _, cx| {
+                    let Some((t, _)) = this.open.take() else { return };
+                    cx.emit(Select(t.source.id.clone(), t.url().to_string()));
+                    cx.notify();
+                })))
+            })
             .when(has_chapters, |d| {
                 d.child(rule())
                     .when(unread, |d| d.child(item("mark-read", "Mark all as read").on_click(cx.listener(move |this, _, _, cx| this.mark_all(&all_read, true, cx)))))
@@ -385,7 +414,7 @@ impl SeriesMenu {
                 if in_library {
                     d.child(item("remove", "Remove from library").text_color(rgb(crate::theme::BAD)).on_click(cx.listener(|this, _, _, cx| {
                         let Some((t, _)) = this.open.take() else { return };
-                        this.store.update(cx, |store, cx| store.remove_from_library(&t.source.id, t.url(), cx));
+                        this.store.update(cx, |store, cx| store.remove_from_library(&[(t.source.id.clone(), t.url().to_string())], cx));
                         crate::sync::run(this.store.clone(), cx);
                         cx.notify();
                     })))
