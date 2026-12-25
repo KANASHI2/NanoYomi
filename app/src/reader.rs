@@ -456,7 +456,9 @@ impl Reader {
         let manga_title = crate::downloads::valid_name(
             self.manga["title"].as_str().unwrap_or("manga"),
             80,
-        );
+        )
+        .trim_end_matches([' ', '.'])
+        .to_string();
         let dir = screenshot_dir(&self.store.read(cx).prefs().screenshot_dir);
         let incognito = self.store.read(cx).prefs().incognito;
 
@@ -479,10 +481,14 @@ impl Reader {
                                 .ok_or_else(|| "Page not downloaded yet".to_string())?
                             }
                         };
-                        let ext = image::guess_format(&bytes)
-                            .ok()
-                            .and_then(|f| f.extensions_str().first().copied())
-                            .unwrap_or("png");
+                        let ext = if is_jxl(&bytes) {
+                            "jxl"
+                        } else {
+                            image::guess_format(&bytes)
+                                .ok()
+                                .and_then(|f| f.extensions_str().first().copied())
+                                .unwrap_or("png")
+                        };
                         let stem = format!("{ch_name} - p{local_page:03}");
                         prepared.push((bytes, stem, ext));
                     }
@@ -1344,7 +1350,7 @@ impl Reader {
             (_, "g") if self.mode == Mode::Vertical || self.double_page => self.cycle_page_gap(cx),
             (_, "f") => window.toggle_fullscreen(),
             (_, "b") => self.open_in_browser(cx),
-            (_, "s" | "S" | "س") if !ev.is_held => self.save_screenshot(cx),
+            (_, "s" | "S") if !ev.is_held => self.save_screenshot(cx),
             (Mode::Paged, "d") => self.set_double_page(!self.double_page, window, cx),
             (Mode::Paged, "o") if self.double_page => self.toggle_shift(window, cx),
             (Mode::Paged, "right") if ev.keystroke.modifiers.shift => self.step_single(self.forward(), window, cx),
@@ -1538,6 +1544,7 @@ pub fn screenshot_dir(custom: &str) -> PathBuf {
         return data.join("screenshots");
     }
     dirs::picture_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Pictures")))
         .map(|p| p.join("NanoYomi"))
         .unwrap_or_else(|| PathBuf::from("screenshots"))
 }
@@ -1550,6 +1557,11 @@ fn unique_screenshot_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
         n += 1;
     }
     path
+}
+
+fn is_jxl(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0x0A])
+        || bytes.starts_with(b"\x00\x00\x00\x0CJXL \x0D\x0A\x87\x0A")
 }
 
 fn start_page(series: Option<&crate::store::Series>, url: &str, start: usize) -> usize {
