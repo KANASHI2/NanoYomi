@@ -894,7 +894,7 @@ impl Library {
                 cx.notify();
             })))
             .child(
-                self.flow.piece(crate::flow::PIECE, div().ml_auto().flex().flex_wrap().gap(u(10.)).child(div().flex().gap(u(6.)).child(sort.0).child(sort.1)).child(self.select_button(cx)).child(self.layout_switch.render("layout", cx.listener(|this, i: &usize, _, cx| {
+                self.flow.piece(crate::flow::PIECE, div().ml_auto().flex().flex_wrap().gap(u(10.)).child(div().flex().gap(u(6.)).child(sort.0).child(sort.1)).child(self.layout_switch.render("layout", cx.listener(|this, i: &usize, _, cx| {
                     this.layout_switch.pick(*i);
                     this.as_list = *i == 1;
                     this.relayout = true;

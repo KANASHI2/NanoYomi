@@ -264,34 +264,6 @@ impl Library {
         cx.notify();
     }
 
-    pub(super) fn select_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let on = self.picks.on;
-        div()
-            .id("select-series")
-            .h(u(40.))
-            .px(u(16.))
-            .flex_none()
-            .rounded(u(20.))
-            .border_1()
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .text_size(u(13.))
-            .map(|d| {
-                if on {
-                    d.bg(rgb(crate::theme::SEL)).border_color(rgb(crate::theme::SEL)).text_color(rgb(crate::theme::ON_SEL))
-                } else {
-                    d.border_color(rgb(LINE)).text_color(rgb(BODY)).hover(|s| s.bg(rgb(crate::theme::ROW)))
-                }
-            })
-            .child("Select")
-            .on_click(cx.listener(|this, _, _, cx| {
-                let start = !this.picks.on;
-                this.stop_picking(cx);
-                this.picks.on = start;
-            }))
-    }
-
     /// Opens above its button.
     fn bar_menu(&self, menu: BarMenu, width: f32, rows: Vec<AnyElement>, cx: &mut Context<Self>) -> Div {
         let panel = div()
