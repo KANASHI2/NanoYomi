@@ -2,7 +2,7 @@ use crate::catalog::small_button;
 use crate::input::{InputEvent, TextInput};
 use crate::registry::Registry;
 use crate::sidebar::{item, ja};
-use crate::store::{Store, SyncStatus};
+use crate::store::{NO_CATEGORY, Store, SyncStatus};
 use crate::{ACCENT, ACCENT_TEXT, BORDER, FAINT, HOVER, LINE, MUTED, RULE, SURFACE, TEXT, fonts, heading, u};
 use crate::theme::rgb;
 use gpui::{
@@ -189,30 +189,6 @@ impl Settings {
             div().child(switch("launch-check-off", "Off", true)).child(switch("launch-check-on", "On", false)),
         );
 
-        let chip = |id: gpui::ElementId, name: String, count: usize, on: bool| {
-            small_button(id, "", on).max_w_full().when(on, |d| d.border_color(rgb(ACCENT))).child(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(u(7.))
-                    .when(on, |d| d.child(gpui::svg().path("icons/pause.svg").flex_none().size(u(11.)).text_color(rgb(ACCENT_TEXT))))
-                    .child(div().min_w_0().truncate().child(name))
-                    .child(div().flex_none().font_family(fonts::mono()).text_size(u(12.)).font_weight(FontWeight::NORMAL).text_color(rgb(FAINT)).child(count.to_string())),
-            )
-        };
-        let block = |title: &'static str, note: &'static str, chips: Vec<Stateful<gpui::Div>>, none: &'static str| {
-            div()
-                .w_full()
-                .py(u(14.))
-                .flex()
-                .flex_col()
-                .child(div().text_size(u(15.)).font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(div().pt(u(2.)).pb(u(10.)).text_size(u(13.)).text_color(rgb(MUTED)).child(note))
-                .children(chips.is_empty().then(|| div().text_size(u(13.)).text_color(rgb(FAINT)).child(none)))
-                .child(div().flex().flex_wrap().gap(u(8.)).children(chips))
-        };
-
         // Sources with series, and any paused from the sidebar
         let mut sources: Vec<(String, String, usize)> = registry.sources.iter().filter(|s| prefs.paused_sources.contains(&s.id)).map(|s| (s.id.clone(), s.label(), 0)).collect();
         for s in &library {
@@ -230,7 +206,7 @@ impl Settings {
             .into_iter()
             .map(|(id, name, count)| {
                 let (on, store) = (prefs.paused_sources.contains(&id), self.store.clone());
-                chip(SharedString::from(format!("pause-source-{id}")).into(), name, count, on)
+                count_chip(SharedString::from(format!("pause-source-{id}")).into(), name, count, on, true)
                     .on_click(move |_, _, cx| store.update(cx, |s, cx| s.edit_prefs(cx, |p| crate::store::flip(&mut p.paused_sources, id.clone()))))
             })
             .collect();
@@ -240,7 +216,7 @@ impl Settings {
             .map(|c| {
                 let (id, on, store) = (c.id, prefs.paused_categories.contains(&c.id), self.store.clone());
                 let count = library.iter().filter(|s| s.categories.contains(&id)).count();
-                chip(("pause-category", id as usize).into(), c.name, count, on)
+                count_chip(("pause-category", id as usize).into(), c.name, count, on, true)
                     .on_click(move |_, _, cx| store.update(cx, |s, cx| s.edit_prefs(cx, |p| crate::store::flip(&mut p.paused_categories, id))))
             })
             .collect();
@@ -250,11 +226,48 @@ impl Settings {
         let missing = library.iter().filter(|s| !prefs.pauses(s) && registry.orphaned(&s.source)).count();
         let mut rows = vec![
             opening,
-            block("Paused sources", "Click a source to leave its series out. You can also right-click it in the sidebar.", source_chips, "No sources yet."),
-            block("Paused categories", "A series is left out if any of its categories is paused.", category_chips, "No categories yet."),
+            chip_block("Paused sources", "Click a source to leave its series out. You can also right-click it in the sidebar.", source_chips, "No sources yet."),
+            chip_block("Paused categories", "A series is left out if any of its categories is paused.", category_chips, "No categories yet."),
         ];
         if !library.is_empty() {
             rows.push(div().w_full().py(u(12.)).text_size(u(13.)).text_color(rgb(crate::BODY)).child(checked_line(library.len(), out, missing)));
+        }
+        rows
+    }
+
+    /// Which new chapters download by themselves
+    fn auto_downloads(&self, cx: &Context<Self>) -> Vec<gpui::Div> {
+        let store = self.store.read(cx);
+        let (prefs, library) = (store.prefs(), store.library());
+        let now = (prefs.auto_download, prefs.auto_download && prefs.auto_by_category);
+        let mode = |id: &'static str, label: &'static str, value: (bool, bool)| {
+            let store = self.store.clone();
+            small_button(id, label, now == value).on_click(move |_, _, cx| store.update(cx, |s, cx| s.edit_prefs(cx, |p| (p.auto_download, p.auto_by_category) = value)))
+        };
+        let mut rows = vec![row(
+            "Download new chapters",
+            "New chapters download as soon as a check finds them.",
+            div().child(mode("auto-off", "Off", (false, false))).child(mode("auto-all", "All series", (true, false))).child(mode("auto-category", "By category", (true, true))),
+        )];
+        if now.1 {
+            let chips = store
+                .categories()
+                .into_iter()
+                .map(|c| (c.id, c.name))
+                .chain([(NO_CATEGORY, "No category".into())])
+                .map(|(id, name)| {
+                    let (on, store) = (prefs.auto_categories.contains(&id), self.store.clone());
+                    let count = library.iter().filter(|s| if id == NO_CATEGORY { s.categories.is_empty() } else { s.categories.contains(&id) }).count();
+                    count_chip(("auto-category", id as usize).into(), name, count, on, false)
+                        .on_click(move |_, _, cx| store.update(cx, |s, cx| s.edit_prefs(cx, |p| crate::store::flip(&mut p.auto_categories, id))))
+                })
+                .collect();
+            rows.push(chip_block("Categories to download", "A series downloads if any of its categories is chosen.", chips, ""));
+        }
+        let chosen: Vec<_> = library.iter().filter(|s| prefs.downloads(s)).collect();
+        if !library.is_empty() && (now.0 || !chosen.is_empty()) {
+            let paused = chosen.iter().filter(|s| prefs.pauses(s)).count();
+            rows.push(div().w_full().py(u(12.)).text_size(u(13.)).text_color(rgb(crate::BODY)).child(downloads_line(library.len(), chosen.len(), paused)));
         }
         rows
     }
@@ -668,16 +681,7 @@ impl Render for Settings {
                     .child(div().flex_1().max_w(u(420.)).child(self.new_category.clone()))
                     .child(action("add-category", "", "Add", false).on_click(cx.listener(|this, _, _, cx| this.add_category(cx)))),
             );
-        let auto = self.store.read(cx).prefs().auto_download;
-        let auto_chip = |id: &'static str, label: &'static str, value: bool, store: Entity<Store>| {
-            small_button(id, label, auto == value).on_click(move |_, _, cx| store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.auto_download = value)))
-        };
         let folder = crate::downloads::dir().map(|d| d.display().to_string()).unwrap_or_default();
-        let downloads = row(
-            "Download new chapters",
-            format!("Downloads new library chapters to {folder}"),
-            div().child(auto_chip("auto-off", "Off", false, self.store.clone())).child(auto_chip("auto-on", "On", true, self.store.clone())),
-        );
         let (custom, format) = { let p = self.store.read(cx).prefs(); (!p.download_dir.is_empty(), p.download_format) };
         let format_chip = |id: &'static str, label: &'static str, value: crate::downloads::Format, store: Entity<Store>| {
             small_button(id, label, format == value).on_click(move |_, _, cx| set_downloads(&store, cx, |p| p.download_format = value))
@@ -1308,7 +1312,7 @@ impl Render for Settings {
                 section("NSFW", "Based on the content warning each extension repo gives its extensions. A source the repo doesn't flag isn't hidden.", many(vec![nsfw_rows, nsfw_categories])),
             ],
             3 => vec![
-                section("Downloads", "", many(vec![downloads, location, kind, badge, screenshots])),
+                section("Downloads", "", many(self.auto_downloads(cx).into_iter().chain([location, kind, badge, screenshots]).collect())),
                 section("Download speed", "Lower these if a site starts refusing downloads.", many(vec![sources_limit, pages_limit])),
                 section("Storage", "", many(vec![storage, pages])),
             ],
@@ -1375,6 +1379,47 @@ impl Render for Settings {
                     ),
             )
     }
+}
+
+/// A choice with how many series it covers
+fn count_chip(id: gpui::ElementId, name: String, count: usize, on: bool, pauses: bool) -> Stateful<gpui::Div> {
+    small_button(id, "", on).max_w_full().when(on, |d| d.border_color(rgb(ACCENT))).child(
+        div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(u(7.))
+            .when(on && pauses, |d| d.child(gpui::svg().path("icons/pause.svg").flex_none().size(u(11.)).text_color(rgb(ACCENT_TEXT))))
+            .child(div().min_w_0().truncate().child(name))
+            .child(div().flex_none().font_family(fonts::mono()).text_size(u(12.)).font_weight(FontWeight::NORMAL).text_color(rgb(FAINT)).child(count.to_string())),
+    )
+}
+
+/// A titled block of chips, or `none` without any
+fn chip_block(title: &'static str, note: &'static str, chips: Vec<Stateful<gpui::Div>>, none: &'static str) -> gpui::Div {
+    div()
+        .w_full()
+        .py(u(14.))
+        .flex()
+        .flex_col()
+        .child(div().text_size(u(15.)).font_weight(FontWeight::SEMIBOLD).child(title))
+        .child(div().pt(u(2.)).pb(u(10.)).text_size(u(13.)).text_color(rgb(MUTED)).child(note))
+        .children(chips.is_empty().then(|| div().text_size(u(13.)).text_color(rgb(FAINT)).child(none)))
+        .child(div().flex().flex_wrap().gap(u(8.)).children(chips))
+}
+
+/// How many series download new chapters
+fn downloads_line(total: usize, on: usize, paused: usize) -> String {
+    let mut line = match on {
+        n if n == total => format!("All {total} series download new chapters."),
+        n => format!("{n} of {total} series download new chapters."),
+    };
+    match paused {
+        0 => {}
+        1 => line += " 1 is paused, so checks don’t look at it.",
+        n => line += &format!(" {n} are paused, so checks don’t look at them."),
+    }
+    line
 }
 
 /// How much of the library a check covers
@@ -1622,4 +1667,11 @@ fn checkbox(id: impl Into<gpui::ElementId>, title: impl Into<gpui::SharedString>
                 )
                 .when(!nested && !note.is_empty(), |d| d.child(div().text_size(u(13.)).text_color(rgb(MUTED)).child(note))),
         )
+}
+
+#[cfg(test)]
+#[test]
+fn the_downloads_line_counts_paused_series() {
+    assert_eq!(downloads_line(9, 9, 0), "All 9 series download new chapters.");
+    assert_eq!(downloads_line(9, 1, 1), "1 of 9 series download new chapters. 1 is paused, so checks don’t look at it.");
 }

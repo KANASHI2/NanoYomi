@@ -209,6 +209,7 @@ fn settings(d: &Data) -> Settings {
             ("reader_zoom", real(p.reader_zoom)),
             ("sidebar_collapsed", flag(p.sidebar_collapsed)),
             ("auto_download", flag(p.auto_download)),
+            ("auto_by_category", flag(p.auto_by_category)),
             ("reader_fullscreen", flag(p.reader_fullscreen)),
             ("chapters_oldest_first", flag(p.chapters_oldest_first)),
             ("hide_cover_hero", flag(p.hide_cover_hero)),
@@ -271,6 +272,9 @@ fn settings(d: &Data) -> Settings {
     if !p.paused_categories.is_empty() {
         list("paused_categories", "", p.paused_categories.iter().map(|c| int(*c)).collect());
     }
+    if !p.auto_categories.is_empty() {
+        list("auto_categories", "", p.auto_categories.iter().map(|c| int(*c)).collect());
+    }
     if !d.renamed_categories.is_empty() {
         list("renamed_categories", "", d.renamed_categories.iter().map(|c| int(*c)).collect());
     }
@@ -322,6 +326,7 @@ fn apply_settings(d: &mut Data, scalars: HashMap<String, Sql>, items: Vec<(Strin
     p.reader_zoom = real("reader_zoom", p.reader_zoom);
     p.sidebar_collapsed = on("sidebar_collapsed", p.sidebar_collapsed);
     p.auto_download = on("auto_download", p.auto_download);
+    p.auto_by_category = on("auto_by_category", p.auto_by_category);
     p.reader_fullscreen = on("reader_fullscreen", p.reader_fullscreen);
     p.chapters_oldest_first = on("chapters_oldest_first", p.chapters_oldest_first);
     p.hide_cover_hero = on("hide_cover_hero", p.hide_cover_hero);
@@ -385,6 +390,11 @@ fn apply_settings(d: &mut Data, scalars: HashMap<String, Sql>, items: Vec<(Strin
             "paused_categories" => {
                 if let Sql::Integer(c) = value {
                     d.prefs.paused_categories.push(c);
+                }
+            }
+            "auto_categories" => {
+                if let Sql::Integer(c) = value {
+                    d.prefs.auto_categories.push(c);
                 }
             }
             "renamed_categories" => {
@@ -967,6 +977,8 @@ mod tests {
                 reader_zoom: Some(1.5),
                 sidebar_collapsed: true,
                 auto_download: true,
+                auto_by_category: true,
+                auto_categories: vec![0, 2],
                 fonts: [("ui".to_string(), "Inter".to_string())].into(),
                 reader_fullscreen: true,
                 chapters_oldest_first: true,
@@ -1141,6 +1153,8 @@ mod tests {
         expected.prefs.launch_check_off = false;
         expected.prefs.paused_sources.clear();
         expected.prefs.paused_categories.clear();
+        expected.prefs.auto_by_category = false;
+        expected.prefs.auto_categories.clear();
         expected.categories[0].modified = 0;
         (expected.prefs.migrate_skip_chapters, expected.prefs.migrate_skip_categories, expected.prefs.migrate_delete_downloads) = (false, false, false);
         for l in expected.trackers.values_mut() {

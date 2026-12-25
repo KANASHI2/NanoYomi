@@ -519,7 +519,7 @@ impl Library {
                         }
                         let site = if details { &v["siteUrl"] } else { &manga["siteUrl"] };
                         store.follow_rename(&source.id, manga["url"].as_str().unwrap_or_default(), site.as_str(), &chapters, cx);
-                        let auto = store.prefs().auto_download;
+                        let auto = store.get(&source.id, manga["url"].as_str().unwrap_or_default()).is_some_and(|s| store.prefs().downloads(s));
                         store.update(&source.id, &source.name, &manga, cx, |s| {
                             let known: std::collections::HashSet<String> = s.chapters.iter().filter_map(|c| c["url"].as_str().map(str::to_string)).collect();
                             // Only when the list was known before, or a first check would download everything.

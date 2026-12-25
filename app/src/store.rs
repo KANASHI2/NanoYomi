@@ -711,6 +711,11 @@ pub struct Prefs {
     pub sidebar_collapsed: bool,
     #[serde(default)]
     pub auto_download: bool,
+    /// Only for series in `auto_categories`
+    #[serde(default)]
+    pub auto_by_category: bool,
+    #[serde(default)]
+    pub auto_categories: Vec<i64>,
     #[serde(default)]
     pub fonts: std::collections::HashMap<String, String>,
     #[serde(default)]
@@ -807,7 +812,16 @@ impl Prefs {
     pub fn pauses(&self, s: &Series) -> bool {
         self.paused_sources.contains(&s.source) || s.categories.iter().any(|c| self.paused_categories.contains(c))
     }
+
+    /// Whether a series' new chapters download by themselves
+    pub fn downloads(&self, s: &Series) -> bool {
+        let categories: &[i64] = if s.categories.is_empty() { &[NO_CATEGORY] } else { &s.categories };
+        self.auto_download && (!self.auto_by_category || categories.iter().any(|c| self.auto_categories.contains(c)))
+    }
 }
+
+/// Stands for series without a category, as real ids start at 1
+pub const NO_CATEGORY: i64 = 0;
 
 /// Adds it, or takes it out if it's there
 pub fn flip<T: PartialEq>(list: &mut Vec<T>, item: T) {
@@ -1614,6 +1628,7 @@ impl Store {
         // A new category can reuse the number, so forget it here too
         self.data.prefs.nsfw_categories.retain(|i| *i != id);
         self.data.prefs.paused_categories.retain(|i| *i != id);
+        self.data.prefs.auto_categories.retain(|i| *i != id);
         self.data.renamed_categories.retain(|i| *i != id);
         if self.data.prefs.start_on == id.to_string() {
             self.data.prefs.start_on.clear();
@@ -2323,6 +2338,24 @@ mod tests {
     }
 
     #[test]
+    fn new_chapters_download_for_the_chosen_series_only() {
+        let mut p = Prefs { auto_download: true, ..Default::default() };
+        let mut s = Series::new("1".into(), "S".into(), Value::Null);
+        s.categories = vec![2, 3];
+        assert!(p.downloads(&s), "all series");
+        p.auto_by_category = true;
+        assert!(!p.downloads(&s), "none chosen yet");
+        p.auto_categories = vec![3];
+        assert!(p.downloads(&s), "one chosen category is enough");
+        s.categories.clear();
+        assert!(!p.downloads(&s));
+        p.auto_categories.push(NO_CATEGORY);
+        assert!(p.downloads(&s));
+        p.auto_download = false;
+        assert!(!p.downloads(&s));
+    }
+
+    #[test]
     fn deleting_a_category_clears_its_nsfw_mark() {
         let mut store = Store::load(std::env::temp_dir().join("nano-no-such-library.json"));
         let cat = |name: &str, order: i64| Category {
@@ -2337,10 +2370,12 @@ mod tests {
         store.data.categories = vec![cat("Reading", 1), cat("Spicy", 2)];
         store.data.prefs.nsfw_categories = vec![2];
         store.data.prefs.paused_categories = vec![2];
+        store.data.prefs.auto_categories = vec![2];
         store.data.prefs.start_on = "2".into();
         store.drop_category(2);
         assert!(store.data.prefs.nsfw_categories.is_empty());
         assert!(store.data.prefs.paused_categories.is_empty());
+        assert!(store.data.prefs.auto_categories.is_empty());
         assert!(store.data.prefs.start_on.is_empty());
         // The next category gets number 2 again and starts unmarked.
         let order = store
