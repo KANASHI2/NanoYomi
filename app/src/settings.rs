@@ -1000,14 +1000,10 @@ impl Render for Settings {
         let heap_chips: Vec<_> = std::iter::once(heap_choice(("heap", 0), format!("Auto · {auto} MB"), None))
             .chain(crate::host::HEAP_CHOICES_MB.map(|mb| heap_choice(("heap", mb as usize), format!("{mb} MB"), Some(mb))))
             .collect();
-        let heap = div()
-            .w_full()
-            .py(u(14.))
-            .flex()
-            .items_center()
-            .gap_4()
-            .child(label("Extension memory", "How much memory extensions can use.").when(restart, |d| d.child(div().text_size(u(13.)).text_color(rgb(ACCENT_TEXT)).child("Restart Nano to apply"))))
-            .child(div().flex_none().flex().gap(u(6.)).children(heap_chips));
+        let heap = labelled_row(
+            label("Extension memory", "How much memory extensions can use.").when(restart, |d| d.child(div().text_size(u(13.)).text_color(rgb(ACCENT_TEXT)).child("Restart Nano to apply"))),
+            div().children(heap_chips),
+        );
 
         let data = self.store.read(cx);
         let (sync_label, sync_dot) = match &data.sync_status {
@@ -1270,8 +1266,13 @@ fn label(title: impl Into<SharedString>, note: impl Into<SharedString>) -> gpui:
 }
 
 fn row(title: &'static str, note: impl Into<SharedString>, controls: gpui::Div) -> gpui::Div {
-    let text = label(title, note).min_w(u(240.));
-    div().w_full().py(u(14.)).flex().flex_wrap().items_center().gap_4().child(text).child(controls.flex_none().flex().gap(u(6.)))
+    labelled_row(label(title, note), controls)
+}
+
+/// Controls drop below the text, then wrap, when space is short.
+fn labelled_row(text: gpui::Div, controls: gpui::Div) -> gpui::Div {
+    let controls = controls.flex_none().max_w_full().flex().flex_wrap().gap(u(6.));
+    div().w_full().py(u(14.)).flex().flex_wrap().items_center().gap_4().child(text.min_w(u(240.))).child(controls)
 }
 
 /// A bordered box with a line between its rows.

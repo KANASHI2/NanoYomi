@@ -690,6 +690,7 @@ impl MangaView {
             }));
         div()
             .relative()
+            .max_w_full()
             .child(button)
             .when(self.cat_menu, |d| d.child(gpui::deferred(panel.absolute().top(u(50.)).left_0()).with_priority(2)))
             .into_any_element()
@@ -1436,7 +1437,7 @@ impl MangaView {
                             .when(!installed, |d| d.child(pill("migrate", "Migrate to another source", true).on_click(cx.listener(|_, _, _, cx| cx.emit(MangaEvent::Migrate)))))
                             .when(installed, |d| d.map(|d| match resume {
                                 Some((index, page, name)) => d.child(
-                                    pill("continue", format!("Continue · {name}"), true).max_w_full().on_click(cx.listener(move |this, _, _, cx| this.read(index, page, cx))),
+                                    pill("continue", format!("Continue · {name}"), true).on_click(cx.listener(move |this, _, _, cx| this.read(index, page, cx))),
                                 ),
                                 None if has_chapters => d.child(pill("first", "Start reading", true).on_click(cx.listener(|this, _, _, cx| {
                                     let last = this.visible.len() - 1;

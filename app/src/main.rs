@@ -200,7 +200,9 @@ pub fn pill(id: &'static str, label: impl Into<SharedString>, primary: bool) -> 
         .items_center()
         .gap_3()
         .cursor_pointer()
-        .child(label.into());
+        // Long names shorten instead of spilling out
+        .max_w_full()
+        .child(div().min_w_0().truncate().child(label.into()));
     if primary {
         d.bg(rgb(ACCENT)).text_color(rgb(theme::ON_ACCENT)).font_weight(FontWeight::SEMIBOLD).hover(|s| s.bg(rgb(ACCENT_TEXT)))
     } else {
