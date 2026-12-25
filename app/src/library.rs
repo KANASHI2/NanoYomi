@@ -10,7 +10,7 @@ use crate::store::{Series, Store, ago, now_ms};
 use crate::segmented::Segmented;
 use crate::theme::rgb;
 use gpui::{App, ClickEvent, Div, MouseButton, MouseDownEvent, Pixels, Point, Task, px};
-use crate::{ACCENT, ACCENT_TEXT, FAINT, LINE, MUTED, RULE, Source, TEXT, heading, pill};
+use crate::{ACCENT, ACCENT_TEXT, FAINT, LINE, MUTED, RULE, SURFACE, Source, TEXT, heading, pill};
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, SharedString, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListOffset, ListState,
     ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div, list,
@@ -30,6 +30,45 @@ const GAP: f32 = 20.;
 /// How many recent chapters the Updates page lists.
 const UPDATES: usize = 100;
 const CONTINUE_READING_SIZE: usize = 10;
+/// Failures in a row before a check gives up on a source.
+const TRIES: usize = 3;
+
+/// A source that failed during a check
+#[derive(Clone)]
+struct Failing {
+    id: String,
+    name: String,
+    /// Failures in a row
+    run: usize,
+    error: String,
+    /// Addresses of its series that weren't checked
+    left: Vec<String>,
+}
+
+impl Failing {
+    /// Whether to skip this series, noting it if so
+    fn skips(all: &mut [Failing], source: &str, url: &str) -> bool {
+        let Some(f) = all.iter_mut().find(|f| f.id == source && f.run >= TRIES) else { return false };
+        f.left.push(url.into());
+        true
+    }
+
+    fn note(all: &mut Vec<Failing>, id: &str, name: &str, url: &str, error: Option<&str>) {
+        let i = all.iter().position(|f| f.id == id).unwrap_or_else(|| {
+            all.push(Failing { id: id.into(), name: name.into(), run: 0, error: String::new(), left: vec![] });
+            all.len() - 1
+        });
+        match error {
+            // A removed series says nothing about the site
+            Some(e) if !e.contains("HTTP error 404") && !e.contains("HTTP error 410") => {
+                all[i].run += 1;
+                all[i].error = e.into();
+                all[i].left.push(url.into());
+            }
+            _ => all[i].run = 0,
+        }
+    }
+}
 
 pub struct Resume {
     pub source: Source,
@@ -184,6 +223,10 @@ pub struct Library {
     /// How the last check went, shown for a moment
     check_note: Option<SharedString>,
     note_clear: Option<Task<()>>,
+    /// Sources the last check gave up on
+    skipped: Vec<Failing>,
+    skipped_open: bool,
+    skipped_closed: Option<Instant>,
     filter: Filter,
     sort: Sort,
     reversed: bool,
@@ -353,7 +396,7 @@ impl Library {
                 if registry.read(cx).ready && !this.checked {
                     this.checked = true;
                     if !this.store.read(cx).prefs().launch_check_off {
-                        this.check_for_updates(cx);
+                        this.check_for_updates(None, cx);
                     }
                 }
                 cx.notify();
@@ -402,6 +445,9 @@ impl Library {
             // NANO_LIBRARY=list starts in the list view (for testing).
             as_list,
             relayout: false,
+            skipped: vec![],
+            skipped_open: false,
+            skipped_closed: None,
             menu: None,
             menu_closed: None,
             menu_prev: None,
@@ -424,23 +470,30 @@ impl Library {
         }
     }
 
-    /// Runs at launch unless that's off, and from the button.
-    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+    /// `retry` only checks what that source had left.
+    fn check_for_updates(&mut self, retry: Option<Failing>, cx: &mut Context<Self>) {
         if self.checking.is_some() {
             return;
         }
-        let targets: Vec<(Source, Value, Arc<Vec<Value>>, bool)> = {
+        let mut targets: Vec<(Source, Value, Arc<Vec<Value>>, bool)> = {
             let (registry, store) = (self.registry.read(cx), self.store.read(cx));
+            let wanted = |s: &&&Series| !store.prefs().pauses(s) && retry.as_ref().is_none_or(|r| r.id == s.source && r.left.iter().any(|url| url == s.url()));
             // A caught up series may have ended since
             let may_end = |s: &Series| s.manga["status"].as_i64() != Some(COMPLETED) && s.stats().caught_up;
-            store.library().iter().filter(|s| !store.prefs().pauses(s)).filter_map(|s| Some((registry.source(&s.source)?, s.manga.clone(), s.chapters.clone(), may_end(s)))).collect()
+            store.library().iter().filter(wanted).filter_map(|s| Some((registry.source(&s.source)?, s.manga.clone(), s.chapters.clone(), may_end(s)))).collect()
         };
+        if retry.is_some() {
+            // The ones that failed came first, so leave them for last
+            targets.reverse();
+        }
         if targets.is_empty() {
+            self.skipped.retain(|f| retry.as_ref().is_some_and(|r| r.id != f.id));
             return self.note_check("Nothing to check".into(), cx);
         }
         let total = targets.len();
         cx.spawn(async move |this, cx| {
             let (mut found, mut reached) = (0, false);
+            let mut failing: Vec<Failing> = vec![];
             for (done, (source, manga, existing_chapters, details)) in targets.into_iter().enumerate() {
                 let url = manga["url"].as_str().unwrap_or_default();
                 let wanted = this.update(cx, |this, cx| {
@@ -450,10 +503,11 @@ impl Library {
                     let store = this.store.read(cx);
                     store.get(&source.id, url).is_some_and(|s| !store.prefs().pauses(s))
                 });
-                if !wanted.unwrap_or(false) {
+                if !wanted.unwrap_or(false) || Failing::skips(&mut failing, &source.id, url) {
                     continue;
                 }
                 let result = source.call(cx, "update", json!({ "manga": manga, "chapters": existing_chapters.as_slice(), "needsDetails": details })).await;
+                Failing::note(&mut failing, &source.id, &source.name, url, result.as_ref().err().map(String::as_str));
                 let Ok(v) = result else { continue };
                 reached = true;
                 let chapters = v["chapters"].as_array().cloned().unwrap_or_default();
@@ -491,7 +545,16 @@ impl Library {
             }
             let _ = this.update(cx, |this, cx| {
                 this.checking = None;
-                if reached {
+                failing.retain(|f| f.run >= TRIES);
+                match &retry {
+                    Some(r) => {
+                        this.skipped.retain(|f| f.id != r.id);
+                        this.skipped.extend(failing);
+                    }
+                    // Nothing reached means you're offline
+                    None => this.skipped = if reached { failing } else { vec![] },
+                }
+                if reached && retry.is_none() {
                     this.store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.last_chapter_check = now_ms()));
                 }
                 match (reached, found) {
@@ -516,6 +579,85 @@ impl Library {
         cx.notify();
     }
 
+    /// Skipped sources, with the reasons behind a click
+    fn skipped_note(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let store = self.store.read(cx);
+        let area = if self.updates_page { crate::store::Area::Updates } else { crate::store::Area::Library };
+        let shown: Vec<Failing> = self.skipped.iter().filter(|f| !store.prefs().paused_sources.contains(&f.id) && !store.hides(area, &f.id)).cloned().collect();
+        if self.checking.is_some() || shown.is_empty() {
+            return None;
+        }
+        let open = self.skipped_open;
+        let button = div()
+            .id("skipped")
+            .h(u(30.))
+            .flex()
+            .items_center()
+            .gap(u(5.))
+            .cursor_pointer()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(ACCENT_TEXT))
+            .child(if shown.len() == 1 { "1 source skipped".to_string() } else { format!("{} sources skipped", shown.len()) })
+            .child(
+                gpui::svg()
+                    .path("icons/chevron.svg")
+                    .flex_none()
+                    .size(u(12.))
+                    .text_color(rgb(ACCENT_TEXT))
+                    .when(open, |d| d.with_transformation(gpui::Transformation::rotate(gpui::radians(std::f32::consts::PI)))),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                // The click that closes it lands here too
+                let just_closed = this.skipped_closed.is_some_and(|t| t.elapsed() < Duration::from_millis(300));
+                this.skipped_open = !this.skipped_open && !just_closed;
+                cx.notify();
+            }));
+        let rows: Vec<_> = shown
+            .into_iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let (id, name, error, left) = (f.id.clone(), f.name.clone(), f.error.clone(), f.left.len());
+                let again = crate::catalog::small_button(("skipped-again", i), "Try again", true).on_click(cx.listener(move |this, _, _, cx| {
+                    this.skipped_open = false;
+                    this.check_for_updates(Some(f.clone()), cx);
+                }));
+                let pause = crate::catalog::small_button(("skipped-pause", i), format!("Pause {name}"), false).on_click(cx.listener(move |this, _, _, cx| {
+                    this.skipped_open = false;
+                    this.store.update(cx, |s, cx| s.edit_prefs(cx, |p| crate::store::flip(&mut p.paused_sources, id.clone())));
+                }));
+                div()
+                    .px(u(18.))
+                    .py(u(16.))
+                    .when(i > 0, |d| d.border_t_1().border_color(rgb(RULE)))
+                    .child(div().text_size(u(14.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(format!("{name} was skipped")))
+                    .child(div().mt(u(4.)).text_color(rgb(crate::BODY)).child(format!("It failed three times in a row, so Nano left it for next time. {left} series weren’t checked.")))
+                    .child(div().mt(u(10.)).px(u(10.)).py(u(8.)).rounded(u(6.)).bg(rgb(crate::theme::BG)).font_family(crate::fonts::mono()).text_size(u(12.)).text_color(rgb(MUTED)).child(error))
+                    .child(div().mt(u(14.)).flex().flex_wrap().gap(u(8.)).child(again).child(pause))
+            })
+            .collect();
+        let panel = div()
+            .id("skipped-menu")
+            .w(u(340.))
+            .max_h(u(420.))
+            .overflow_y_scroll()
+            .rounded(u(10.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(SURFACE))
+            .shadow_lg()
+            .occlude()
+            .children(rows)
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.skipped_open = false;
+                this.skipped_closed = Some(Instant::now());
+                cx.notify();
+            }));
+        // Kept in the window when it's narrow
+        let panel = gpui::anchored().anchor(gpui::Anchor::TopRight).snap_to_window_with_margin(u(8.)).child(panel);
+        let note = div().relative().child(button).when(open, |d| d.child(div().absolute().top(u(38.)).right_0().child(gpui::deferred(panel).with_priority(1))));
+        Some(div().flex().items_center().gap(u(8.)).child(div().text_color(rgb(FAINT)).child("·")).child(note).into_any_element())
+    }
+
     /// The page title, with the check for new chapters on the right.
     fn title(&self, title: &str, note: String, cx: &mut Context<Self>) -> AnyElement {
         let last = self.store.read(cx).prefs().last_chapter_check;
@@ -529,22 +671,32 @@ impl Library {
         let button = crate::catalog::small_button("check-chapters", "Check for new chapters", false)
             .text_color(rgb(TEXT))
             .when(busy, |d| d.opacity(0.45).cursor_default())
-            .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(cx)));
+            .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(None, cx)));
         let check = div()
             .flex_none()
+            .max_w_full()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(u(14.))
             .text_size(u(13.))
-            .child(div().flex().items_center().gap(u(8.)).text_color(rgb(color)).children(self.checking.map(|(done, total)| ring(done as f32 / total as f32))).child(status))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(8.))
+                    .child(div().flex().items_center().gap(u(8.)).text_color(rgb(color)).children(self.checking.map(|(done, total)| ring(done as f32 / total as f32))).child(status))
+                    .children(self.skipped_note(cx)),
+            )
             .child(button);
         div()
             .px(u(PAD))
             .pt(u(32.))
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_4()
-            .child(div().flex_1().min_w_0().child(heading(title, note)))
+            .child(div().flex_1().min_w(u(160.)).child(heading(title, note)))
             .when(self.library_len > 0, |d| d.child(check))
             .into_any_element()
     }
@@ -1408,6 +1560,26 @@ impl Render for Library {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_source_is_skipped_after_three_failures_in_a_row() {
+        use super::Failing;
+        let mut all = vec![];
+        let note = |all: &mut Vec<Failing>, url: &str, error: Option<&str>| Failing::note(all, "1", "Kagane", url, error);
+        note(&mut all, "a", Some("Timed out"));
+        note(&mut all, "b", Some("Timed out"));
+        note(&mut all, "c", None);
+        note(&mut all, "d", Some("Timed out"));
+        note(&mut all, "e", Some("HTTP error 404"));
+        note(&mut all, "f", Some("Timed out"));
+        note(&mut all, "g", Some("Timed out"));
+        assert!(!Failing::skips(&mut all, "1", "h"), "an answer starts the count again");
+        note(&mut all, "h", Some("HTTP error 500"));
+        assert!(Failing::skips(&mut all, "1", "i"));
+        assert!(!Failing::skips(&mut all, "2", "j"), "other sources carry on");
+        assert_eq!(all[0].left, ["a", "b", "d", "f", "g", "h", "i"]);
+        assert_eq!(all[0].error, "HTTP error 500");
+    }
+
     #[test]
     fn only_completed_series_are_finished() {
         let done = crate::store::Stats { caught_up: true, read_fraction: Some(1.), ..Default::default() };
