@@ -54,10 +54,13 @@ impl EventEmitter<SeeAll> for GlobalSearch {}
 impl GlobalSearch {
     pub fn new(registry: Entity<Registry>, store: Entity<Store>, cache: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| TextInput::new("Search every source…", cx));
-        let subs = vec![cx.subscribe(&input, |this, input, _: &InputEvent, cx| {
-            let q = input.read(cx).text.trim().to_string();
-            this.search(q, cx);
-        })];
+        let subs = vec![
+            cx.subscribe(&input, |this, input, _: &InputEvent, cx| {
+                let q = input.read(cx).text.trim().to_string();
+                this.search(q, cx);
+            }),
+            cx.observe(&store, |_, _, cx| cx.notify()),
+        ];
         GlobalSearch { registry, store, cache, input, query: String::new(), rows: vec![], scroll: ScrollHandle::new(), shelves: vec![], slides: Default::default(), covers: Covers::default(), generation: 0, _subs: subs }
     }
 
@@ -117,7 +120,20 @@ impl GlobalSearch {
                     .map(|(j, manga)| {
                         let title = manga["title"].as_str().unwrap_or("Untitled").to_string();
                         let url = manga["thumbnailUrl"].as_str().map(str::to_string);
-                        let image = self.covers.get(&self.cache, Some(Fetch::Cover(source.clone())), url.as_deref(), |g: &mut GlobalSearch| &mut g.covers, cx);
+                        let custom = self
+                            .store
+                            .read(cx)
+                            .get(&source.id, manga["url"].as_str().unwrap_or_default())
+                            .and_then(|s| s.custom_cover.clone());
+                        let image = self.covers.get_custom(
+                            &self.cache,
+                            custom.as_deref(),
+                            Some(Fetch::Cover(source.clone())),
+                            url.as_deref(),
+                            None,
+                            |g: &mut GlobalSearch| &mut g.covers,
+                            cx,
+                        );
                         let source = source.clone();
                         let (menu_source, menu_manga) = (source.clone(), manga.clone());
                         div()

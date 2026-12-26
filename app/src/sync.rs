@@ -637,6 +637,7 @@ fn incoming_from(
     };
     let mut raw = raw.unwrap_or_default();
     let s = &mut series[ix];
+    // Custom covers are local files, never part of sync or backup messages, so keep the one here.
     if let Some(memo) = memo_of(m, M_MEMO) {
         s.manga["memo"] = memo;
     }
@@ -1147,6 +1148,8 @@ fn restore_series(
             let s = &mut series[ix];
             if let Some(old) = before {
                 s.in_library |= old.in_library;
+                // Custom covers are device-local, so restoring a backup never replaces the local choice.
+                s.custom_cover = old.custom_cover;
                 let added: Vec<i64> = s
                     .categories
                     .iter()
@@ -1997,6 +2000,26 @@ mod tests {
         assert_eq!(list[0].marks.get("/c0"), Some(&true), "read here stays read");
         assert!(list[0].bookmarks.contains("/c2"));
         assert!(list[0].sync.is_none(), "still unsynced, so it goes up next sync");
+    }
+
+    #[test]
+    fn custom_covers_stay_device_local_through_sync_and_backup() {
+        let mut s = series();
+        s.in_library = true;
+        let name = "secret-cover-0123456789.png";
+        s.custom_cover = Some(name.into());
+        let has = |bytes: &[u8]| bytes.windows(name.len()).any(|w| w == name.as_bytes());
+        for msg in [backup_manga(&s, None, &categories()), outgoing(&s, None, 1000, &categories()).0] {
+            assert!(!has(&msg.encode()), "the local filename must not be transmitted");
+        }
+
+        let mut list = vec![s.clone()];
+        incoming(&mut list, &backup_manga(&s, None, &categories()), None, &HashMap::new(), false, &categories()).unwrap();
+        assert_eq!(list[0].custom_cover.as_deref(), Some(name));
+
+        let mut list = vec![s.clone()];
+        restore_series(&mut list, &[backup_manga(&series(), None, &categories())], &HashMap::new(), &categories());
+        assert_eq!(list[0].custom_cover.as_deref(), Some(name), "a restore keeps the local cover");
     }
 
     #[test]

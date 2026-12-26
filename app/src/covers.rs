@@ -52,6 +52,108 @@ pub fn clear_cache() {
     }
 }
 
+static CUSTOM_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_custom_dir(dir: PathBuf) {
+    let _ = CUSTOM_DIR.set(dir);
+}
+
+pub fn custom_dir_ready() -> bool {
+    CUSTOM_DIR.get().is_some()
+}
+
+/// Custom covers are plain filenames inside `CUSTOM_DIR`, never paths.
+fn valid_name(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    let mut parts = Path::new(name).components();
+    matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(part)), None) if part.to_str() == Some(name))
+}
+
+fn custom_path_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    valid_name(name).then(|| dir.join(name))
+}
+
+pub fn custom_path(name: &str) -> Option<PathBuf> {
+    CUSTOM_DIR.get().and_then(|d| custom_path_in(d, name))
+}
+
+pub fn has_custom(name: &str) -> bool {
+    custom_path(name).is_some_and(|p| p.is_file())
+}
+
+fn write_custom_in(dir: &Path, bytes: &[u8], key: &str, ext: &str) -> Result<String, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let base = format!("{:016x}-{}", crate::fnv(key), crate::store::now_ms());
+    let mut n = 0;
+    let mut name = format!("{base}.{ext}");
+    while dir.join(&name).exists() {
+        n += 1;
+        name = format!("{base}-{n}.{ext}");
+    }
+    let dest = dir.join(&name);
+    if let Err(e) = std::fs::write(&dest, bytes) {
+        let _ = std::fs::remove_file(&dest);
+        return Err(format!("{}: {e}", dest.display()));
+    }
+    Ok(name)
+}
+
+fn save_custom_in(dir: &Path, src: &Path, key: &str) -> Result<String, String> {
+    let bytes = std::fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let ext = images::validate_image(&bytes)?;
+    write_custom_in(dir, &bytes, key, ext)
+}
+
+pub fn save_custom(src: &Path, key: &str) -> Result<String, String> {
+    let dir = CUSTOM_DIR.get().ok_or_else(|| "custom covers folder not set".to_string())?;
+    save_custom_in(dir, src, key)
+}
+
+fn copy_custom_in(dir: &Path, name: &str, key: &str) -> Result<String, String> {
+    let path = custom_path_in(dir, name).ok_or_else(|| "invalid custom cover name".to_string())?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let ext = images::validate_image(&bytes)?;
+    write_custom_in(dir, &bytes, key, ext)
+}
+
+/// Makes a separate copy of an existing custom cover under a new filename.
+pub fn copy_custom(name: &str, key: &str) -> Result<String, String> {
+    let dir = CUSTOM_DIR.get().ok_or_else(|| "custom covers folder not set".to_string())?;
+    copy_custom_in(dir, name, key)
+}
+
+pub fn remove_custom(name: &str) {
+    if let Some(p) = custom_path(name)
+        && let Err(e) = std::fs::remove_file(&p)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("cover: remove {}: {e}", p.display());
+    }
+}
+
+fn prune_custom_covers_in(dir: &Path, referenced: &HashSet<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else { continue };
+        if valid_name(name) && !referenced.contains(name) && entry.path().is_file()
+            && let Err(e) = std::fs::remove_file(entry.path())
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("cover: remove orphan {}: {e}", entry.path().display());
+        }
+    }
+}
+
+/// Removes custom cover files no series points at any more.
+pub fn prune_custom_covers(referenced: &HashSet<String>) {
+    if let Some(dir) = CUSTOM_DIR.get() {
+        prune_custom_covers_in(dir, referenced);
+    }
+}
+
 fn cache_path(url: &str) -> Option<PathBuf> {
     CACHE_DIR.get().map(|d| d.join(format!("{:016x}", crate::fnv(url))))
 }
@@ -65,10 +167,10 @@ pub async fn load_cover(source: &Source, cx: &mut gpui::AsyncApp, url: &str) -> 
     let size = || images::fill((CARD_W * 2.) as u32, (CARD_H * 2.) as u32);
     let read = move |p: PathBuf| async move { images::decode_bytes(std::fs::read(&p).map_err(|e| e.to_string())?, size()).await };
     let cached = cache_path(url);
-    if let Some(p) = cached.clone().filter(|p| fresh(p)) {
-        if let Ok(picture) = cx.background_executor().spawn(read(p)).await {
-            return Ok(picture);
-        }
+    if let Some(p) = cached.clone().filter(|p| fresh(p))
+        && let Ok(picture) = cx.background_executor().spawn(read(p)).await
+    {
+        return Ok(picture);
     }
     let downloaded = source.call(cx, "download", json!({ "url": url })).await.and_then(|v| {
         v.as_str().map(PathBuf::from).ok_or_else(|| "no file from host".to_string())
@@ -98,10 +200,20 @@ pub async fn load_cover(source: &Source, cx: &mut gpui::AsyncApp, url: &str) -> 
         .await
 }
 
-/// The cover as downloaded, for viewing large.
-pub async fn load_full(cx: &mut gpui::AsyncApp, url: &str) -> Option<Picture> {
-    let path = cache_path(url)?;
-    cx.background_executor().spawn(async move { images::decode_bytes(std::fs::read(path).ok()?, images::fit(1600, 2400)).await.ok() }).await
+/// The cover as downloaded (or the user's custom cover if present), for viewing large.
+pub async fn load_full(cx: &mut gpui::AsyncApp, url: Option<&str>, custom: Option<String>) -> Option<Picture> {
+    if let Some(path) = custom.as_deref().and_then(custom_path).filter(|p| p.is_file())
+        && let Some(pic) = cx
+            .background_executor()
+            .spawn(async move { images::decode_bytes(std::fs::read(path).ok()?, images::fit(1600, 2400)).await.ok() })
+            .await
+    {
+        return Some(pic);
+    }
+    let path = cache_path(url?)?;
+    cx.background_executor()
+        .spawn(async move { images::decode_bytes(std::fs::read(path).ok()?, images::fit(1600, 2400)).await.ok() })
+        .await
 }
 
 /// The folder or archive name of the lowest numbered chapter, by name among ties and unnumbered ones
@@ -169,10 +281,10 @@ fn first_page(series: &Path, chapter: &str) -> Option<Vec<u8>> {
 async fn load_local(series: PathBuf, chapter: Option<String>) -> Result<Picture, String> {
     let size = || images::fill((CARD_W * 2.) as u32, (CARD_H * 2.) as u32);
     for file in cover_files(&series) {
-        if let Ok(bytes) = std::fs::read(file) {
-            if let Ok(picture) = images::decode_bytes(bytes, size()).await {
-                return Ok(picture);
-            }
+        if let Ok(bytes) = std::fs::read(file)
+            && let Ok(picture) = images::decode_bytes(bytes, size()).await
+        {
+            return Ok(picture);
         }
     }
     let page = chapter.and_then(|c| first_page(&series, &c)).ok_or_else(|| format!("{}: no cover or page", series.display()))?;
@@ -188,6 +300,8 @@ pub struct Folder {
 
 pub enum Fetch {
     Cover(Source),
+    /// A user-chosen local cover image stored in `CUSTOM_DIR`.
+    File(PathBuf),
     /// A series folder and its earliest chapter, for when the normal cover won't load
     Local(PathBuf, Option<String>),
     Icon,
@@ -211,6 +325,15 @@ async fn fetch(how: Fetch, cx: &mut gpui::AsyncApp, url: &str) -> Result<Picture
                 .spawn(async move { images::decode_bytes(crate::extensions::fetch_icon(&url)?, images::fill(88, 88)).await })
                 .await
         }
+        Fetch::File(path) => {
+            let size = images::fill((CARD_W * 2.) as u32, (CARD_H * 2.) as u32);
+            cx.background_executor()
+                .spawn(async move {
+                    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    images::decode_bytes(bytes, size).await
+                })
+                .await
+        }
     }
 }
 
@@ -223,6 +346,29 @@ pub struct Covers {
 }
 
 impl Covers {
+    /// Like `get_or_borrow`, but prefers the user's custom cover when present on disk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_custom<V: 'static>(
+        &mut self,
+        cache: &Entity<ImageCache>,
+        custom: Option<&str>,
+        how: Option<Fetch>,
+        url: Option<&str>,
+        folder: Option<&Folder>,
+        field: fn(&mut V) -> &mut Covers,
+        cx: &mut Context<V>,
+    ) -> Option<Arc<RenderImage>> {
+        if let Some(name) = custom {
+            let key = format!("custom:{name}");
+            if let Some(path) = custom_path(name).filter(|p| p.is_file()) {
+                let img = self.get(cache, Some(Fetch::File(path)), Some(&key), field, cx);
+                if img.is_some() || !self.failed.contains(&key) {
+                    return img;
+                }
+            }
+        }
+        self.get_or_borrow(cache, how, url, folder, field, cx)
+    }
     /// `get`, borrowing from a downloaded series' folder once the normal cover can't be loaded
     pub fn get_or_borrow<V: 'static>(
         &mut self,
@@ -386,5 +532,41 @@ fn a_series_folder_stands_in_for_its_cover() {
     std::fs::write(root.join("Cover.JPG"), b"art").unwrap();
     assert_eq!(cover_files(&root), [root.join("Cover.JPG")]);
     assert_ne!(local_key(&root), before);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(test)]
+#[test]
+fn custom_cover_names_are_plain_files_and_copies_validate() {
+    for good in ["a.png", "abc-123.webp"] {
+        assert!(valid_name(good), "{good}");
+    }
+    for bad in ["", ".", "..", "a/b", "a\\b", "a\0b", "../x"] {
+        assert!(!valid_name(bad), "{bad:?}");
+    }
+    let root = std::env::temp_dir().join(format!("nano-custom-cover-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let covers = root.join("custom_covers");
+    let source = root.join("red.avif");
+    let avif = include_bytes!("../testdata/red.avif");
+    std::fs::write(&source, avif).unwrap();
+    let saved = save_custom_in(&covers, &source, "one").unwrap();
+    assert!(saved.ends_with(".avif"), "{saved}");
+    let copy = copy_custom_in(&covers, &saved, "two").unwrap();
+    assert_ne!(saved, copy);
+    assert_eq!(std::fs::read(covers.join(&copy)).unwrap(), avif);
+
+    let bad = root.join("bad.png");
+    std::fs::write(&bad, b"not an image").unwrap();
+    assert!(save_custom_in(&covers, &bad, "bad").is_err());
+    assert!(copy_custom_in(&covers, "../outside", "bad").is_err());
+
+    let referenced = HashSet::from([saved.clone()]);
+    prune_custom_covers_in(&covers, &referenced);
+    assert!(covers.join(&saved).is_file());
+    assert!(!covers.join(&copy).exists());
+    prune_custom_covers_in(&covers, &HashSet::new());
+    assert!(!covers.join(&saved).exists());
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -73,6 +73,9 @@ pub struct Series {
     pub history_cleared_at: i64,
     #[serde(default)]
     pub chapter_progress: std::collections::BTreeMap<String, ChapterProgress>,
+    /// Local filename inside `<data_dir>/custom_covers/` chosen by the user to replace the series cover.
+    #[serde(default)]
+    pub custom_cover: Option<String>,
     /// Set by zooming in the reader, over the default
     #[serde(default)]
     pub reader_zoom: Option<f32>,
@@ -176,19 +179,28 @@ impl Series {
             independent_chapters: true,
             history_cleared_at: 0,
             chapter_progress: Default::default(),
+            custom_cover: None,
             reader_zoom: None,
             auto_download: None,
         }
     }
 
-    /// In the library, read, or with an unsynced change.
-    pub(crate) fn kept(&self) -> bool {
+    /// Whether anything on this device still needs the series.
+    fn kept_locally(&self) -> bool {
         self.in_library
             || self.progress.is_some()
             || !self.marks.is_empty()
             || !self.bookmarks.is_empty()
-            || crate::sync::unsent(self)
-            || crate::sync::unsent_v1(self)
+    }
+
+    /// In the library, read, or with an unsynced change.
+    pub(crate) fn kept(&self) -> bool {
+        self.kept_locally() || crate::sync::unsent(self) || crate::sync::unsent_v1(self)
+    }
+
+    /// Cover-only records are deliberate, but only while their file is still there.
+    fn retained(&self) -> bool {
+        self.kept() || self.custom_cover.as_deref().is_some_and(crate::covers::has_custom)
     }
 
     pub fn url(&self) -> &str {
@@ -543,6 +555,7 @@ fn join(s: &mut Series, other: &Series, new: &[Value]) {
             s.categories.push(c);
         }
     }
+    s.custom_cover = s.custom_cover.take().or(other.custom_cover);
     s.reader_zoom = s.reader_zoom.or(other.reader_zoom);
     s.auto_download = s.auto_download.or(other.auto_download);
     if other.in_library && !s.in_library {
@@ -564,6 +577,7 @@ fn follow_rename(series: &mut [Series], source: &str, url: &str, site: Option<&s
     if let Some(other) = other.filter(|&o| same_chapters(&series[o].chapters, chapters)) {
         let gone = &mut series[other];
         let copy = gone.clone();
+        gone.custom_cover = None;
         // A synced one stays until the removal syncs
         gone.in_library = false;
         gone.clear_progress();
@@ -1135,14 +1149,14 @@ impl Store {
     pub fn load(path: PathBuf) -> Self {
         let db_path = path.with_extension("db");
         let mut db = db::Db::new(db_path.clone());
-        let mut data: Data = match db.load() {
-            Ok(Some(data)) => data,
-            Ok(None) => Self::recover(&path, &db_path, &mut db),
+        let (mut data, loaded): (Data, bool) = match db.load() {
+            Ok(Some(data)) => (data, true),
+            Ok(None) => (Self::recover(&path, &db_path, &mut db), false),
             Err(e) => {
                 eprintln!("{}: {e}", db_path.display());
                 db = db::Db::new(db_path.clone());
                 Self::set_aside(&db_path);
-                Self::recover(&path, &db_path, &mut db)
+                (Self::recover(&path, &db_path, &mut db), false)
             }
         };
         if db_path.exists() {
@@ -1150,6 +1164,11 @@ impl Store {
         }
         for s in &mut data.series {
             s.migrate_read_marks();
+        }
+        if loaded && crate::covers::custom_dir_ready() {
+            data.series.retain(Series::retained);
+            let referenced: std::collections::HashSet<String> = data.series.iter().filter_map(|s| s.custom_cover.clone()).collect();
+            crate::covers::prune_custom_covers(&referenced);
         }
         Store {
             history_undo_gen: 0,
@@ -1269,7 +1288,7 @@ impl Store {
         if after_progress.is_some() && after_progress != before_progress {
             self.history_undo.clear();
         }
-        self.data.series.retain(Series::kept);
+        self.data.series.retain(Series::retained);
         self.save_soon(cx);
         cx.notify();
         out
@@ -1307,10 +1326,27 @@ impl Store {
         f: impl FnOnce(&mut Vec<Series>) -> T,
     ) -> T {
         let out = f(&mut self.data.series);
-        self.data.series.retain(Series::kept);
+        self.data.series.retain(Series::retained);
         self.save_soon(cx);
         cx.notify();
         out
+    }
+
+    fn referenced_custom_covers(&self) -> std::collections::HashSet<String> {
+        self.data
+            .series
+            .iter()
+            .filter_map(|s| s.custom_cover.clone())
+            .chain(self.library_undo.iter().filter_map(|s| s.custom_cover.clone()))
+            .chain(self.history_undo.iter().filter_map(|e| e.custom_cover().cloned()))
+            .collect()
+    }
+
+    pub fn remove_custom_cover_if_unused(&self, name: &str) {
+        let referenced = self.referenced_custom_covers();
+        if !referenced.contains(name) {
+            crate::covers::remove_custom(name);
+        }
     }
 
     pub fn library_undo(&self) -> &[Series] {
@@ -1398,6 +1434,12 @@ impl Store {
         self.library_undo.extend(removed);
         let stamp = Instant::now();
         self.library_undo_at = stamp;
+        // A cover alone doesn't keep a removed series; Undo still has the file until it expires.
+        self.edit_group(keys, cx, |s| {
+            if !s.kept_locally() && s.custom_cover.is_some() {
+                s.custom_cover = None;
+            }
+        });
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(UNDO_FOR).await;
             let _ = this.update(cx, |s, cx| {
@@ -1415,7 +1457,10 @@ impl Store {
     }
 
     pub fn dismiss_library_undo(&mut self, cx: &mut Context<Self>) {
-        self.library_undo.clear();
+        let old: Vec<String> = self.library_undo.drain(..).filter_map(|s| s.custom_cover).collect();
+        for name in old {
+            self.remove_custom_cover_if_unused(&name);
+        }
         cx.notify();
     }
 
@@ -1434,7 +1479,7 @@ impl Store {
     }
 
     /// Clears reading progress from all series and appends lightweight snapshots for Undo.
-    pub fn clear_history(&mut self, cx: &mut Context<Self>) {
+        pub fn clear_history(&mut self, cx: &mut Context<Self>) {
         let at = now_ms();
         let cleared = self.edit_series(cx, |series| clear_all_progress(series, at));
         if !cleared.is_empty() {
@@ -1454,7 +1499,10 @@ impl Store {
 
     pub fn dismiss_history_undo(&mut self, cx: &mut Context<Self>) {
         if !self.history_undo.is_empty() {
-            self.history_undo.clear();
+            let old: Vec<String> = self.history_undo.drain(..).filter_map(|e| e.custom_cover().cloned()).collect();
+            for name in old {
+                self.remove_custom_cover_if_unused(&name);
+            }
             cx.notify();
         }
     }
@@ -1965,9 +2013,19 @@ pub enum HistoryEntry {
         progress: Progress,
         chapter_progress: std::collections::BTreeMap<String, ChapterProgress>,
         cleared_at: i64,
+        custom_cover: Option<String>,
     },
     /// Series will be dropped by `Series::kept`, so keep the full record to re-insert on Undo.
     Dropped(Box<Series>),
+}
+
+impl HistoryEntry {
+    fn custom_cover(&self) -> Option<&String> {
+        match self {
+            HistoryEntry::Progress { custom_cover, .. } => custom_cover.as_ref(),
+            HistoryEntry::Dropped(s) => s.custom_cover.as_ref(),
+        }
+    }
 }
 
 fn take_history_entry(s: &mut Series, at: i64) -> Option<HistoryEntry> {
@@ -1976,6 +2034,7 @@ fn take_history_entry(s: &mut Series, at: i64) -> Option<HistoryEntry> {
     let prev_cleared_at = s.history_cleared_at;
     s.clear_progress();
     s.history_cleared_at = prev_cleared_at.max(at).max(progress.at);
+    let custom_cover = if s.kept_locally() { None } else { s.custom_cover.take() };
     if s.kept() {
         Some(HistoryEntry::Progress {
             source: s.source.clone(),
@@ -1983,12 +2042,14 @@ fn take_history_entry(s: &mut Series, at: i64) -> Option<HistoryEntry> {
             progress,
             chapter_progress,
             cleared_at: prev_cleared_at,
+            custom_cover,
         })
     } else {
         let mut snapshot = s.clone();
         snapshot.progress = Some(progress);
         snapshot.chapter_progress = chapter_progress;
         snapshot.history_cleared_at = prev_cleared_at;
+        snapshot.custom_cover = custom_cover;
         Some(HistoryEntry::Dropped(Box::new(snapshot)))
     }
 }
@@ -2069,6 +2130,7 @@ pub(crate) fn restore_removed(series: &mut Vec<Series>, removed: Vec<Series>) {
             Some(s) => {
                 s.in_library = true;
                 s.added_at = old.added_at;
+                s.custom_cover = s.custom_cover.take().or(old.custom_cover);
             }
             None => {
                 // The removal may already have been synced, so send the series again
@@ -2083,40 +2145,28 @@ pub(crate) fn restore_removed(series: &mut Vec<Series>, removed: Vec<Series>) {
 
 pub(crate) fn restore_progress_entries(series: &mut Vec<Series>, saved: Vec<HistoryEntry>) {
     for entry in saved {
-        let (source, url, progress, chapter_progress, cleared_at, dropped) = match entry {
-            HistoryEntry::Progress {
-                source,
-                url,
-                progress,
-                chapter_progress,
-                cleared_at,
-            } => (source, url, progress, chapter_progress, cleared_at, None),
+        let (source, url, progress, chapter_progress, cleared_at, custom_cover, dropped) = match entry {
+            HistoryEntry::Progress { source, url, progress, chapter_progress, cleared_at, custom_cover } => {
+                (source, url, progress, chapter_progress, cleared_at, custom_cover, None)
+            }
             HistoryEntry::Dropped(mut old) => {
-                let Some(progress) = old.progress.take() else {
-                    continue;
-                };
+                let Some(progress) = old.progress.take() else { continue };
                 let chapter_progress = std::mem::take(&mut old.chapter_progress);
                 let cleared_at = old.history_cleared_at;
-                (
-                    old.source.clone(),
-                    old.url().to_string(),
-                    progress,
-                    chapter_progress,
-                    cleared_at,
-                    Some(old),
-                )
+                let custom_cover = old.custom_cover.clone();
+                (old.source.clone(), old.url().to_string(), progress, chapter_progress, cleared_at, custom_cover, Some(old))
             }
         };
-        match series
-            .iter_mut()
-            .find(|s| s.source == source && s.url() == url)
-        {
-            Some(s) if s.progress.is_none() => {
-                s.progress = Some(progress);
-                s.chapter_progress = chapter_progress;
-                s.history_cleared_at = cleared_at;
+        match series.iter_mut().find(|s| s.source == source && s.url() == url) {
+            Some(s) => {
+                s.custom_cover = s.custom_cover.take().or(custom_cover);
+                // Read again after clearing, so keep the newer progress
+                if s.progress.is_none() {
+                    s.progress = Some(progress);
+                    s.chapter_progress = chapter_progress;
+                    s.history_cleared_at = cleared_at;
+                }
             }
-            Some(_) => {} // read again after clearing; keep the newer progress
             None => {
                 if let Some(mut old) = dropped {
                     old.progress = Some(progress);
@@ -3085,6 +3135,15 @@ fn a_library_from_a_newer_nano_is_spotted_and_left_alone() {
     wreck(&dir);
     assert!(!Store::too_new(&json), "a broken one still goes to recovery");
     assert!(!Store::too_new(&dir.join("none.json")));
+}
+
+#[cfg(test)]
+#[test]
+fn a_custom_cover_does_not_keep_a_removed_series_by_itself() {
+    let mut s = Series::new("1".into(), "A".into(), serde_json::json!({ "url": "/a" }));
+    s.custom_cover = Some("cover.png".into());
+    assert!(!s.kept());
+    assert!(!s.retained(), "a cover-only record needs its file to still exist");
 }
 
 #[cfg(test)]
