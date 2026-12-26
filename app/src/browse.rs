@@ -285,7 +285,19 @@ impl Browse {
     fn card(&mut self, i: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let title = self.mangas[i]["title"].as_str().unwrap_or("Untitled").to_string();
         let url = self.mangas[i]["thumbnailUrl"].as_str().map(str::to_string);
-        let image = self.covers.get(&self.cache, self.source.clone().map(Fetch::Cover), url.as_deref(), |b: &mut Browse| &mut b.covers, cx);
+        let custom = self.source.as_ref().and_then(|source| {
+            let url = self.mangas[i]["url"].as_str().unwrap_or_default();
+            self.store.read(cx).get(&source.id, url).and_then(|s| s.custom_cover.clone())
+        });
+        let image = self.covers.get_custom(
+            &self.cache,
+            custom.as_deref(),
+            self.source.clone().map(Fetch::Cover),
+            url.as_deref(),
+            None,
+            |b: &mut Browse| &mut b.covers,
+            cx,
+        );
         div()
             .id(("card", i))
             .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {

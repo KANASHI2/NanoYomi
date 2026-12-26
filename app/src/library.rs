@@ -764,7 +764,16 @@ impl Library {
         let s = &self.series[ix];
         let source = self.registry.read(cx).source(&s.source);
         let url = s.manga["thumbnailUrl"].as_str().map(str::to_string);
-        self.covers.get(&self.cache, source.map(Fetch::Cover), url.as_deref(), |l: &mut Library| &mut l.covers, cx)
+        let custom = s.custom_cover.clone();
+        self.covers.get_custom(
+            &self.cache,
+            custom.as_deref(),
+            source.map(Fetch::Cover),
+            url.as_deref(),
+            None,
+            |l: &mut Library| &mut l.covers,
+            cx,
+        )
     }
 
     fn item(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {

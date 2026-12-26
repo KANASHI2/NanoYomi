@@ -623,7 +623,7 @@ impl Root {
         let library = cx.new(|cx| Library::new(store.clone(), registry.clone(), cache.clone(), cx));
         let browse = cx.new(|cx| Browse::new(registry.clone(), store.clone(), cache.clone(), cx));
         let global = cx.new(|cx| global::GlobalSearch::new(registry.clone(), store.clone(), cache.clone(), cx));
-        let menu = menu::init(store.clone(), cx);
+        let menu = menu::init(store.clone(), cache.clone(), cx);
         let subs = vec![
             cx.subscribe_in(&menu, window, |this, _, ev: &OpenManga, window, cx| this.open_manga(ev, window, cx)),
             cx.subscribe_in(&menu, window, |this, _, ev: &saved::OpenSaved, window, cx| this.open_saved(ev, window, cx)),
@@ -1034,6 +1034,7 @@ fn main() {
         return ask_to_update();
     }
     covers::set_cache_dir(data_dir.join("covers"));
+    covers::set_custom_dir(data_dir.join("custom_covers"));
     cache_db::open(&data_dir.join("cache.db"));
     page_cache::set_dir(data_dir.join("pages"));
     downloads::set_dir(data_dir.join("downloads"));

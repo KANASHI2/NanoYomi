@@ -24,6 +24,8 @@ struct Row {
     manga: Value,
     chapters: Vec<Value>,
     folder: Folder,
+    /// The library record this folder was matched to, which may have a different URL than the sidecar.
+    library: Option<(String, String)>,
 }
 
 pub struct Saved {
@@ -114,8 +116,9 @@ impl Saved {
         rest.sort();
         chapters.extend(rest.into_iter().map(|n| json!({ "name": n, "url": format!("local:{}/{}/{}", found.source_dir, title, n), "scanlator": "" })));
         newest_first(&mut chapters, &listed);
+        let library = from_library.map(|s| (s.source.clone(), s.url().to_string()));
         let folder = Folder { chapter: earliest_chapter(&chapters), dir: found.dir, key: local_key };
-        Row { source, manga, chapters, folder }
+        Row { source, manga, chapters, folder, library }
     }
 
     fn card(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -124,14 +127,25 @@ impl Saved {
         let url = row.manga["thumbnailUrl"].as_str().filter(|u| !u.is_empty()).map(str::to_string);
         let title = row.manga["title"].as_str().unwrap_or_default().to_string();
         let count = row.chapters.len();
+        let custom = library_series(self.store.read(cx), row).and_then(|s| s.custom_cover.clone());
         let field: fn(&mut Saved) -> &mut Covers = |s| &mut s.covers;
-        let image = self.covers.get_or_borrow(&self.cache, how, url.as_deref(), Some(&row.folder), field, cx);
+        let image = self.covers.get_custom(
+            &self.cache,
+            custom.as_deref(),
+            how,
+            url.as_deref(),
+            Some(&row.folder),
+            field,
+            cx,
+        );
         let w = self.card_w;
         div()
             .id(("saved", i))
             .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                 let row = &this.rows[i];
-                crate::menu::show(row.source.clone(), row.manga.clone(), Some(row.chapters.clone()), ev.position, cx);
+                let manga = library_series(this.store.read(cx), row)
+                    .map_or_else(|| row.manga.clone(), |s| s.manga.clone());
+                crate::menu::show(row.source.clone(), manga, Some(row.chapters.clone()), ev.position, cx);
             }))
             .w(u(w))
             .flex()
@@ -158,7 +172,7 @@ impl Render for Saved {
         let store = self.store.read(cx);
         self.shown = (0..self.rows.len()).filter(|&i| {
             let row = &self.rows[i];
-            let saved = store.get(&row.source.id, row.manga["url"].as_str().unwrap_or_default());
+            let saved = library_series(store, row);
             !(store.hides(crate::store::Area::Downloaded, &row.source.id) || saved.is_some_and(|s| store.hides_series(crate::store::Area::Downloaded, s)))
         }).collect();
         self.cols = cols;
@@ -196,6 +210,18 @@ impl Render for Saved {
             )
             .child(crate::scrollbar(self.grid.clone()))
     }
+}
+
+/// Finds the library record for a downloaded folder, even when its sidecar has another or no URL.
+fn library_series<'a>(store: &'a Store, row: &Row) -> Option<&'a crate::store::Series> {
+    row.library
+        .as_ref()
+        .and_then(|(source, url)| store.get(source, url))
+        .or_else(|| store.get(&row.source.id, row.manga["url"].as_str().unwrap_or_default()))
+        .or_else(|| {
+            let title = row.manga["title"].as_str().unwrap_or_default();
+            store.all_series().iter().find(|s| s.source == row.source.id && s.title() == title)
+        })
 }
 
 fn newest_first(chapters: &mut [Value], listed: &[Value]) {
