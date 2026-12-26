@@ -188,7 +188,10 @@ impl Migrate {
         let downloaded = crate::downloads::downloaded(&old, from.title()).len();
         from.migrate_read_marks();
         let side = Side::of(&from.counted(), &from.chapters);
-        let subs = vec![cx.subscribe(&query, |this, _, _: &InputEvent, cx| this.search(cx))];
+        let subs = vec![
+            cx.subscribe(&query, |this, _, _: &InputEvent, cx| this.search(cx)),
+            cx.observe(&store, |_, _, cx| cx.notify()),
+        ];
         let mut this = Migrate { scroll: Default::default(), registry: registry.clone(), store, cache, from, old, downloaded, side, side_scroll: ScrollHandle::new(), targets, picked: None, query, covers: Covers::default(), previews: HashMap::new(), draft: None, settings: None, pending: None, status: "".into(), busy: false, _subs: subs };
         this.search(cx);
         this
@@ -411,12 +414,24 @@ impl Migrate {
         // A copy keeps the old series, so it keeps its downloads too
         let delete = !keep_old && prefs.migrate_delete_downloads && self.downloaded > 0;
         let from = &self.from;
+        let key = format!("{}:{}", source.id, manga["url"].as_str().unwrap_or_default());
+        let cover = match transfer_cover(from.custom_cover.as_deref(), keep_old, &key, crate::covers::has_custom, crate::covers::copy_custom) {
+            Ok(cover) => cover,
+            Err(e) => {
+                self.busy = false;
+                self.status = format!("Couldn't copy the cover: {e}").into();
+                return cx.notify();
+            }
+        };
         self.store.update(cx, |store, cx| {
             store.update(&source.id, &source.name, manga, cx, |s| {
                 s.manga = manga.clone();
                 s.chapters = Arc::new(chapters.clone());
                 s.in_library = from.in_library || s.in_library;
                 s.added_at = from.added_at;
+                if let Some(name) = cover {
+                    s.custom_cover = Some(name);
+                }
                 if with_chapters {
                     s.migrate_read_marks();
                     if let Some(p) = &carried.progress {
@@ -439,6 +454,7 @@ impl Migrate {
                 // A record with no library entry and no progress gets dropped.
                 store.update(&from.source, &from.source_name, &from.manga, cx, |s| {
                     s.in_library = false;
+                    s.custom_cover = None;
                     // Reading history stays on the old series when it wasn't carried over
                     if with_chapters {
                         s.clear_progress();
@@ -724,6 +740,26 @@ fn reading(p: &Progress, chapters: &[Value]) -> String {
     }
 }
 
+/// Moves the old filename to the target, or makes a separate copy for Copy.
+fn transfer_cover(
+    name: Option<&str>,
+    keep_old: bool,
+    key: &str,
+    exists: impl Fn(&str) -> bool,
+    copy: impl FnOnce(&str, &str) -> Result<String, String>,
+) -> Result<Option<String>, String> {
+    match name {
+        Some(name) if exists(name) => {
+            if keep_old {
+                copy(name, key).map(Some)
+            } else {
+                Ok(Some(name.to_string()))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 /// The source's chapter number, or one read from the name when it's unset (as Mihon does).
 pub fn chapter_number(c: &Value) -> Option<f64> {
     c["chapterNumber"].as_f64().filter(|n| *n >= 0.).or_else(|| c["name"].as_str().and_then(name_number))
@@ -809,7 +845,20 @@ impl Render for Migrate {
                         .map(|(r, m)| {
                             let title = m["title"].as_str().unwrap_or("Untitled").to_string();
                             let url = m["thumbnailUrl"].as_str().map(str::to_string);
-                            let image = self.covers.get(&self.cache, Some(Fetch::Cover(source.clone())), url.as_deref(), |m: &mut Migrate| &mut m.covers, cx);
+                            let custom = self
+                                .store
+                                .read(cx)
+                                .get(&source.id, m["url"].as_str().unwrap_or_default())
+                                .and_then(|s| s.custom_cover.clone());
+                            let image = self.covers.get_custom(
+                                &self.cache,
+                                custom.as_deref(),
+                                Some(Fetch::Cover(source.clone())),
+                                url.as_deref(),
+                                None,
+                                |v: &mut Migrate| &mut v.covers,
+                                cx,
+                            );
                             let on = picked == Some((t, r));
                             div()
                                 .id(("pick", t * 1000 + r))
@@ -959,9 +1008,24 @@ impl Render for Migrate {
 
 #[cfg(test)]
 #[test]
+fn migrating_carries_or_copies_the_custom_cover() {
+    let exists = |n: &str| n == "cover.png";
+    let copy = |name: &str, key: &str| Ok(format!("{key}-{name}"));
+    let moved = transfer_cover(Some("cover.png"), false, "new", exists, copy).unwrap();
+    assert_eq!(moved.as_deref(), Some("cover.png"));
+    let copied = transfer_cover(Some("cover.png"), true, "new", exists, copy).unwrap();
+    assert_eq!(copied.as_deref(), Some("new-cover.png"));
+    assert_eq!(transfer_cover(None, false, "new", exists, copy).unwrap(), None);
+    assert_eq!(transfer_cover(Some("missing.png"), true, "new", exists, copy).unwrap(), None);
+    let failed = transfer_cover(Some("cover.png"), true, "new", exists, |_, _| Err("bad image".into()));
+    assert_eq!(failed.unwrap_err(), "bad image");
+}
+
+#[cfg(test)]
+#[test]
 fn read_chapters_and_bookmarks_carry_over_by_number() {
     let chapter = |url: &str, n: f64| json!({ "url": url, "name": format!("Ch. {n}"), "chapterNumber": n });
-    let mut from = Series { source: "1".into(), source_name: "A".into(), manga: json!({}), in_library: true, added_at: 0, chapters: std::sync::Arc::new(vec![chapter("/a/3", 3.), chapter("/a/2", 2.), chapter("/a/1", 1.)]), progress: None, hidden_scanlators: vec![], scanlators_chosen: false, sync: None, sync1: None, marks: Default::default(), bookmarks: Default::default(), categories: vec![], tracks: vec![], independent_chapters: true, history_cleared_at: 0, chapter_progress: Default::default(), reader_zoom: None, auto_download: None };
+    let mut from = Series { source: "1".into(), source_name: "A".into(), manga: json!({}), in_library: true, added_at: 0, chapters: std::sync::Arc::new(vec![chapter("/a/3", 3.), chapter("/a/2", 2.), chapter("/a/1", 1.)]), progress: None, hidden_scanlators: vec![], scanlators_chosen: false, sync: None, sync1: None, marks: Default::default(), bookmarks: Default::default(), categories: vec![], tracks: vec![], independent_chapters: true, history_cleared_at: 0, chapter_progress: Default::default(), reader_zoom: None, auto_download: None, custom_cover: None };
     from.mark(&["/a/2".into()], true);
     from.toggle_bookmark("/a/3");
     let new = [chapter("/b/3", 3.), chapter("/b/2", 2.), chapter("/b/1", 1.)];

@@ -148,6 +148,33 @@ fn open(bytes: &[u8]) -> Result<DynamicImage, String> {
     image::load_from_memory(bytes).map_err(|e| format!("not an image ({e})"))
 }
 
+fn is_jxl(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xff, 0x0a]) || bytes.starts_with(b"\x00\x00\x00\x0CJXL \x0D\x0A\x87\x0A")
+}
+
+fn extension_of(bytes: &[u8]) -> Option<&'static str> {
+    if is_jxl(bytes) {
+        return Some("jxl");
+    }
+    match image::guess_format(bytes).ok()? {
+        image::ImageFormat::Png => Some("png"),
+        image::ImageFormat::Jpeg => Some("jpg"),
+        image::ImageFormat::Gif => Some("gif"),
+        image::ImageFormat::WebP => Some("webp"),
+        image::ImageFormat::Avif => Some("avif"),
+        _ => None,
+    }
+}
+
+/// Decodes the image with the same decoder the reader uses, returning its real file extension.
+pub fn validate_image(bytes: &[u8]) -> Result<&'static str, String> {
+    let image = open(bytes)?;
+    if image.width() == 0 || image.height() == 0 {
+        return Err("not an image (empty size)".into());
+    }
+    extension_of(bytes).ok_or_else(|| "not a supported image".into())
+}
+
 fn avif(bytes: &[u8]) -> Result<DynamicImage, String> {
     use avif_decode::{Decoder, Image};
     let img = Decoder::from_avif(bytes).and_then(|d| d.to_image()).map_err(|e| format!("not an image ({e})"))?;
@@ -232,6 +259,30 @@ mod tests {
 
     fn red(w: u32, h: u32) -> DynamicImage {
         DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(w, h, image::Rgba([255, 0, 0, 255])))
+    }
+
+    fn encoded(img: DynamicImage, format: image::ImageFormat) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, format).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn validate_image_decodes_and_names_real_format() {
+        assert_eq!(validate_image(include_bytes!("../testdata/red.avif")).unwrap(), "avif");
+        for (format, ext) in [
+            (image::ImageFormat::Png, "png"),
+            (image::ImageFormat::Jpeg, "jpg"),
+            (image::ImageFormat::Gif, "gif"),
+            (image::ImageFormat::WebP, "webp"),
+        ] {
+            let bytes = encoded(red(4, 4), format);
+            assert_eq!(validate_image(&bytes).unwrap(), ext, "{format:?}");
+        }
+        assert!(validate_image(b"not an image").is_err());
+        assert!(validate_image(b"").is_err());
+        assert_eq!(extension_of(&[0xff, 0x0a]), Some("jxl"));
+        assert_eq!(extension_of(b"\x00\x00\x00\x0CJXL \x0D\x0A\x87\x0A"), Some("jxl"));
     }
 
     fn solid(w: u32, h: u32) -> Picture {

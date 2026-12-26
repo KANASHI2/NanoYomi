@@ -1177,11 +1177,13 @@ impl MangaView {
 
     fn open_cover(&mut self, thumb: Arc<gpui::RenderImage>, cx: &mut Context<Self>) {
         let url = self.manga["thumbnailUrl"].as_str().map(str::to_string);
+        let custom = self
+            .store
+            .read(cx)
+            .get(&self.source.id, self.url())
+            .and_then(|s| s.custom_cover.clone());
         cx.spawn(async move |this, cx| {
-            let picture = match url {
-                Some(url) => crate::covers::load_full(cx, &url).await,
-                None => None,
-            };
+            let picture = crate::covers::load_full(cx, url.as_deref(), custom).await;
             let _ = this.update(cx, |this, cx| {
                 let large = picture.and_then(|p| p.first().cloned());
                 let full = large.is_some();
@@ -1254,7 +1256,20 @@ impl MangaView {
     fn hero(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let url = self.manga["thumbnailUrl"].as_str().map(str::to_string);
         let fetch = self.source.installed.then(|| Fetch::Cover(self.source.clone()));
-        let cover = self.covers.get_or_borrow(&self.cache, fetch, url.as_deref(), self.folder.as_ref(), |m: &mut MangaView| &mut m.covers, cx);
+        let custom = self
+            .store
+            .read(cx)
+            .get(&self.source.id, self.url())
+            .and_then(|s| s.custom_cover.clone());
+        let cover = self.covers.get_custom(
+            &self.cache,
+            custom.as_deref(),
+            fetch,
+            url.as_deref(),
+            self.folder.as_ref(),
+            |m: &mut MangaView| &mut m.covers,
+            cx,
+        );
         let (has_saved, in_library, tracked, resume) = {
             let store = self.store.read(cx);
             match store.get(&self.source.id, self.url()) {

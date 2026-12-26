@@ -73,6 +73,9 @@ pub struct Series {
     pub history_cleared_at: i64,
     #[serde(default)]
     pub chapter_progress: std::collections::BTreeMap<String, ChapterProgress>,
+    /// Local filename inside `<data_dir>/custom_covers/` chosen by the user to replace the series cover.
+    #[serde(default)]
+    pub custom_cover: Option<String>,
     /// Set by zooming in the reader, over the default
     #[serde(default)]
     pub reader_zoom: Option<f32>,
@@ -176,6 +179,7 @@ impl Series {
             independent_chapters: true,
             history_cleared_at: 0,
             chapter_progress: Default::default(),
+            custom_cover: None,
             reader_zoom: None,
             auto_download: None,
         }
@@ -189,6 +193,11 @@ impl Series {
             || !self.bookmarks.is_empty()
             || crate::sync::unsent(self)
             || crate::sync::unsent_v1(self)
+    }
+
+    /// Cover-only records are deliberate, but only while their file is still there.
+    fn retained(&self) -> bool {
+        self.kept() || self.custom_cover.as_deref().is_some_and(crate::covers::has_custom)
     }
 
     pub fn url(&self) -> &str {
@@ -1131,14 +1140,14 @@ impl Store {
     pub fn load(path: PathBuf) -> Self {
         let db_path = path.with_extension("db");
         let mut db = db::Db::new(db_path.clone());
-        let mut data: Data = match db.load() {
-            Ok(Some(data)) => data,
-            Ok(None) => Self::recover(&path, &db_path, &mut db),
+        let (mut data, loaded): (Data, bool) = match db.load() {
+            Ok(Some(data)) => (data, true),
+            Ok(None) => (Self::recover(&path, &db_path, &mut db), false),
             Err(e) => {
                 eprintln!("{}: {e}", db_path.display());
                 db = db::Db::new(db_path.clone());
                 Self::set_aside(&db_path);
-                Self::recover(&path, &db_path, &mut db)
+                (Self::recover(&path, &db_path, &mut db), false)
             }
         };
         if db_path.exists() {
@@ -1146,6 +1155,11 @@ impl Store {
         }
         for s in &mut data.series {
             s.migrate_read_marks();
+        }
+        if loaded && crate::covers::custom_dir_ready() {
+            data.series.retain(Series::retained);
+            let referenced: std::collections::HashSet<String> = data.series.iter().filter_map(|s| s.custom_cover.clone()).collect();
+            crate::covers::prune_custom_covers(&referenced);
         }
         Store {
             history_undo_gen: 0,
@@ -1265,7 +1279,7 @@ impl Store {
         if after_progress.is_some() && after_progress != before_progress {
             self.history_undo.clear();
         }
-        self.data.series.retain(Series::kept);
+        self.data.series.retain(Series::retained);
         self.save_soon(cx);
         cx.notify();
         out
@@ -1303,10 +1317,30 @@ impl Store {
         f: impl FnOnce(&mut Vec<Series>) -> T,
     ) -> T {
         let out = f(&mut self.data.series);
-        self.data.series.retain(Series::kept);
+        self.data.series.retain(Series::retained);
         self.save_soon(cx);
         cx.notify();
         out
+    }
+
+    fn referenced_custom_covers(&self) -> std::collections::HashSet<String> {
+        self.data
+            .series
+            .iter()
+            .filter_map(|s| s.custom_cover.clone())
+            .chain(self.library_undo.iter().filter_map(|s| s.custom_cover.clone()))
+            .chain(self.history_undo.iter().filter_map(|e| match e {
+                HistoryEntry::Dropped(s) => s.custom_cover.clone(),
+                HistoryEntry::Progress { .. } => None,
+            }))
+            .collect()
+    }
+
+    pub fn remove_custom_cover_if_unused(&self, name: &str) {
+        let referenced = self.referenced_custom_covers();
+        if !referenced.contains(name) {
+            crate::covers::remove_custom(name);
+        }
     }
 
     pub fn library_undo(&self) -> &[Series] {
@@ -1394,6 +1428,12 @@ impl Store {
         self.library_undo.extend(removed);
         let stamp = Instant::now();
         self.library_undo_at = stamp;
+        // A cover alone doesn't keep a removed series; Undo still has the file until it expires.
+        self.edit_group(keys, cx, |s| {
+            if !s.kept() && s.custom_cover.is_some() {
+                s.custom_cover = None;
+            }
+        });
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(UNDO_FOR).await;
             let _ = this.update(cx, |s, cx| {
@@ -1411,7 +1451,10 @@ impl Store {
     }
 
     pub fn dismiss_library_undo(&mut self, cx: &mut Context<Self>) {
-        self.library_undo.clear();
+        let old: Vec<String> = self.library_undo.drain(..).filter_map(|s| s.custom_cover).collect();
+        for name in old {
+            self.remove_custom_cover_if_unused(&name);
+        }
         cx.notify();
     }
 
@@ -1426,6 +1469,13 @@ impl Store {
         {
             self.history_undo.push(entry);
             self.schedule_undo_dismiss(cx);
+            if self.get(source, url).is_some_and(|s| !s.kept() && s.custom_cover.is_some()) {
+                self.edit_series(cx, |series| {
+                    if let Some(s) = series.iter_mut().find(|s| s.source == source && s.url() == url) {
+                        s.custom_cover = None;
+                    }
+                });
+            }
         }
     }
 
@@ -1434,8 +1484,26 @@ impl Store {
         let at = now_ms();
         let cleared = self.edit_series(cx, |series| clear_all_progress(series, at));
         if !cleared.is_empty() {
+            let dropped: Vec<(String, String)> = cleared
+                .iter()
+                .filter_map(|e| match e {
+                    HistoryEntry::Dropped(s) => Some((s.source.clone(), s.url().to_string())),
+                    HistoryEntry::Progress { .. } => None,
+                })
+                .collect();
             self.history_undo.extend(cleared);
             self.schedule_undo_dismiss(cx);
+            if !dropped.is_empty() {
+                self.edit_series(cx, |series| {
+                    for s in series.iter_mut() {
+                        if !s.kept()
+                            && dropped.iter().any(|(source, url)| s.source == *source && s.url() == url)
+                        {
+                            s.custom_cover = None;
+                        }
+                    }
+                });
+            }
         }
     }
 
@@ -1450,7 +1518,17 @@ impl Store {
 
     pub fn dismiss_history_undo(&mut self, cx: &mut Context<Self>) {
         if !self.history_undo.is_empty() {
-            self.history_undo.clear();
+            let old: Vec<String> = self
+                .history_undo
+                .drain(..)
+                .filter_map(|e| match e {
+                    HistoryEntry::Dropped(s) => s.custom_cover,
+                    HistoryEntry::Progress { .. } => None,
+                })
+                .collect();
+            for name in old {
+                self.remove_custom_cover_if_unused(&name);
+            }
             cx.notify();
         }
     }
@@ -3081,6 +3159,15 @@ fn a_library_from_a_newer_nano_is_spotted_and_left_alone() {
     wreck(&dir);
     assert!(!Store::too_new(&json), "a broken one still goes to recovery");
     assert!(!Store::too_new(&dir.join("none.json")));
+}
+
+#[cfg(test)]
+#[test]
+fn a_custom_cover_does_not_keep_a_removed_series_by_itself() {
+    let mut s = Series::new("1".into(), "A".into(), serde_json::json!({ "url": "/a" }));
+    s.custom_cover = Some("cover.png".into());
+    assert!(!s.kept());
+    assert!(!s.retained(), "a cover-only record needs its file to still exist");
 }
 
 #[cfg(test)]
