@@ -185,14 +185,17 @@ impl Series {
         }
     }
 
-    /// In the library, read, or with an unsynced change.
-    pub(crate) fn kept(&self) -> bool {
+    /// Whether anything on this device still needs the series.
+    fn kept_locally(&self) -> bool {
         self.in_library
             || self.progress.is_some()
             || !self.marks.is_empty()
             || !self.bookmarks.is_empty()
-            || crate::sync::unsent(self)
-            || crate::sync::unsent_v1(self)
+    }
+
+    /// In the library, read, or with an unsynced change.
+    pub(crate) fn kept(&self) -> bool {
+        self.kept_locally() || crate::sync::unsent(self) || crate::sync::unsent_v1(self)
     }
 
     /// Cover-only records are deliberate, but only while their file is still there.
@@ -552,6 +555,7 @@ fn join(s: &mut Series, other: &Series, new: &[Value]) {
             s.categories.push(c);
         }
     }
+    s.custom_cover = s.custom_cover.take().or(other.custom_cover);
     s.reader_zoom = s.reader_zoom.or(other.reader_zoom);
     s.auto_download = s.auto_download.or(other.auto_download);
     if other.in_library && !s.in_library {
@@ -573,6 +577,7 @@ fn follow_rename(series: &mut [Series], source: &str, url: &str, site: Option<&s
     if let Some(other) = other.filter(|&o| same_chapters(&series[o].chapters, chapters)) {
         let gone = &mut series[other];
         let copy = gone.clone();
+        gone.custom_cover = None;
         // A synced one stays until the removal syncs
         gone.in_library = false;
         gone.clear_progress();
@@ -1329,10 +1334,7 @@ impl Store {
             .iter()
             .filter_map(|s| s.custom_cover.clone())
             .chain(self.library_undo.iter().filter_map(|s| s.custom_cover.clone()))
-            .chain(self.history_undo.iter().filter_map(|e| match e {
-                HistoryEntry::Dropped(s) => s.custom_cover.clone(),
-                HistoryEntry::Progress { .. } => None,
-            }))
+            .chain(self.history_undo.iter().filter_map(|e| e.custom_cover().cloned()))
             .collect()
     }
 
@@ -1430,7 +1432,7 @@ impl Store {
         self.library_undo_at = stamp;
         // A cover alone doesn't keep a removed series; Undo still has the file until it expires.
         self.edit_group(keys, cx, |s| {
-            if !s.kept() && s.custom_cover.is_some() {
+            if !s.kept_locally() && s.custom_cover.is_some() {
                 s.custom_cover = None;
             }
         });
@@ -1469,41 +1471,16 @@ impl Store {
         {
             self.history_undo.push(entry);
             self.schedule_undo_dismiss(cx);
-            if self.get(source, url).is_some_and(|s| !s.kept() && s.custom_cover.is_some()) {
-                self.edit_series(cx, |series| {
-                    if let Some(s) = series.iter_mut().find(|s| s.source == source && s.url() == url) {
-                        s.custom_cover = None;
-                    }
-                });
-            }
         }
     }
 
     /// Clears reading progress from all series and appends lightweight snapshots for Undo.
-    pub fn clear_history(&mut self, cx: &mut Context<Self>) {
+        pub fn clear_history(&mut self, cx: &mut Context<Self>) {
         let at = now_ms();
         let cleared = self.edit_series(cx, |series| clear_all_progress(series, at));
         if !cleared.is_empty() {
-            let dropped: Vec<(String, String)> = cleared
-                .iter()
-                .filter_map(|e| match e {
-                    HistoryEntry::Dropped(s) => Some((s.source.clone(), s.url().to_string())),
-                    HistoryEntry::Progress { .. } => None,
-                })
-                .collect();
             self.history_undo.extend(cleared);
             self.schedule_undo_dismiss(cx);
-            if !dropped.is_empty() {
-                self.edit_series(cx, |series| {
-                    for s in series.iter_mut() {
-                        if !s.kept()
-                            && dropped.iter().any(|(source, url)| s.source == *source && s.url() == url)
-                        {
-                            s.custom_cover = None;
-                        }
-                    }
-                });
-            }
         }
     }
 
@@ -1518,14 +1495,7 @@ impl Store {
 
     pub fn dismiss_history_undo(&mut self, cx: &mut Context<Self>) {
         if !self.history_undo.is_empty() {
-            let old: Vec<String> = self
-                .history_undo
-                .drain(..)
-                .filter_map(|e| match e {
-                    HistoryEntry::Dropped(s) => s.custom_cover,
-                    HistoryEntry::Progress { .. } => None,
-                })
-                .collect();
+            let old: Vec<String> = self.history_undo.drain(..).filter_map(|e| e.custom_cover().cloned()).collect();
             for name in old {
                 self.remove_custom_cover_if_unused(&name);
             }
@@ -2039,9 +2009,19 @@ pub enum HistoryEntry {
         progress: Progress,
         chapter_progress: std::collections::BTreeMap<String, ChapterProgress>,
         cleared_at: i64,
+        custom_cover: Option<String>,
     },
     /// Series will be dropped by `Series::kept`, so keep the full record to re-insert on Undo.
     Dropped(Box<Series>),
+}
+
+impl HistoryEntry {
+    fn custom_cover(&self) -> Option<&String> {
+        match self {
+            HistoryEntry::Progress { custom_cover, .. } => custom_cover.as_ref(),
+            HistoryEntry::Dropped(s) => s.custom_cover.as_ref(),
+        }
+    }
 }
 
 fn take_history_entry(s: &mut Series, at: i64) -> Option<HistoryEntry> {
@@ -2050,6 +2030,7 @@ fn take_history_entry(s: &mut Series, at: i64) -> Option<HistoryEntry> {
     let prev_cleared_at = s.history_cleared_at;
     s.clear_progress();
     s.history_cleared_at = prev_cleared_at.max(at).max(progress.at);
+    let custom_cover = if s.kept_locally() { None } else { s.custom_cover.take() };
     if s.kept() {
         Some(HistoryEntry::Progress {
             source: s.source.clone(),
@@ -2057,12 +2038,14 @@ fn take_history_entry(s: &mut Series, at: i64) -> Option<HistoryEntry> {
             progress,
             chapter_progress,
             cleared_at: prev_cleared_at,
+            custom_cover,
         })
     } else {
         let mut snapshot = s.clone();
         snapshot.progress = Some(progress);
         snapshot.chapter_progress = chapter_progress;
         snapshot.history_cleared_at = prev_cleared_at;
+        snapshot.custom_cover = custom_cover;
         Some(HistoryEntry::Dropped(Box::new(snapshot)))
     }
 }
@@ -2143,6 +2126,7 @@ pub(crate) fn restore_removed(series: &mut Vec<Series>, removed: Vec<Series>) {
             Some(s) => {
                 s.in_library = true;
                 s.added_at = old.added_at;
+                s.custom_cover = s.custom_cover.take().or(old.custom_cover);
             }
             None => {
                 // The removal may already have been synced, so send the series again
@@ -2157,40 +2141,28 @@ pub(crate) fn restore_removed(series: &mut Vec<Series>, removed: Vec<Series>) {
 
 pub(crate) fn restore_progress_entries(series: &mut Vec<Series>, saved: Vec<HistoryEntry>) {
     for entry in saved {
-        let (source, url, progress, chapter_progress, cleared_at, dropped) = match entry {
-            HistoryEntry::Progress {
-                source,
-                url,
-                progress,
-                chapter_progress,
-                cleared_at,
-            } => (source, url, progress, chapter_progress, cleared_at, None),
+        let (source, url, progress, chapter_progress, cleared_at, custom_cover, dropped) = match entry {
+            HistoryEntry::Progress { source, url, progress, chapter_progress, cleared_at, custom_cover } => {
+                (source, url, progress, chapter_progress, cleared_at, custom_cover, None)
+            }
             HistoryEntry::Dropped(mut old) => {
-                let Some(progress) = old.progress.take() else {
-                    continue;
-                };
+                let Some(progress) = old.progress.take() else { continue };
                 let chapter_progress = std::mem::take(&mut old.chapter_progress);
                 let cleared_at = old.history_cleared_at;
-                (
-                    old.source.clone(),
-                    old.url().to_string(),
-                    progress,
-                    chapter_progress,
-                    cleared_at,
-                    Some(old),
-                )
+                let custom_cover = old.custom_cover.clone();
+                (old.source.clone(), old.url().to_string(), progress, chapter_progress, cleared_at, custom_cover, Some(old))
             }
         };
-        match series
-            .iter_mut()
-            .find(|s| s.source == source && s.url() == url)
-        {
-            Some(s) if s.progress.is_none() => {
-                s.progress = Some(progress);
-                s.chapter_progress = chapter_progress;
-                s.history_cleared_at = cleared_at;
+        match series.iter_mut().find(|s| s.source == source && s.url() == url) {
+            Some(s) => {
+                s.custom_cover = s.custom_cover.take().or(custom_cover);
+                // Read again after clearing, so keep the newer progress
+                if s.progress.is_none() {
+                    s.progress = Some(progress);
+                    s.chapter_progress = chapter_progress;
+                    s.history_cleared_at = cleared_at;
+                }
             }
-            Some(_) => {} // read again after clearing; keep the newer progress
             None => {
                 if let Some(mut old) = dropped {
                     old.progress = Some(progress);

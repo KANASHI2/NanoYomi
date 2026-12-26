@@ -510,14 +510,20 @@ impl Migrate {
         let h = w * CARD_H / CARD_W;
         let picked = self.picked().map(|(_, source, manga)| (source.clone(), manga.clone()));
         let (old, old_manga) = (self.old.clone(), self.from.manga.clone());
-        let mut art = |source: &Source, manga: &Value, name: String, color: u32| {
+        let old_custom = self.from.custom_cover.clone().filter(|n| crate::covers::has_custom(n));
+        let new_custom = old_custom.clone().or_else(|| {
+            let (source, manga) = picked.as_ref()?;
+            let url = manga["url"].as_str().unwrap_or_default();
+            self.store.read(cx).get(&source.id, url)?.custom_cover.clone()
+        });
+        let mut art = |source: &Source, manga: &Value, custom: Option<&str>, name: String, color: u32| {
             let how = source.installed.then(|| Fetch::Cover(source.clone()));
-            let image = self.covers.get(&self.cache, how, manga["thumbnailUrl"].as_str(), |m: &mut Migrate| &mut m.covers, cx);
+            let image = self.covers.get_custom(&self.cache, custom, how, manga["thumbnailUrl"].as_str(), None, |m: &mut Migrate| &mut m.covers, cx);
             half().child(cover(image, manga["title"].as_str().unwrap_or("Untitled"), w, h, 0)).child(caption(name, color))
         };
-        let before = art(&old, &old_manga, format!("{} · NOW", self.from.source_name.to_uppercase()), MUTED);
+        let before = art(&old, &old_manga, old_custom.as_deref(), format!("{} · NOW", self.from.source_name.to_uppercase()), MUTED);
         let after = match &picked {
-            Some((source, manga)) => art(source, manga, source.name.to_uppercase(), TEXT),
+            Some((source, manga)) => art(source, manga, new_custom.as_deref(), source.name.to_uppercase(), TEXT),
             None => half().child(div().w(u(w)).h(u(h)).rounded(u(4.)).border_1().border_dashed().border_color(rgb(LINE))).child(caption("NOT PICKED".into(), FAINT)),
         };
         let (good, title, why) = self.summary(with_chapters);

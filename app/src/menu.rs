@@ -108,6 +108,7 @@ impl SeriesMenu {
     fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Series)) {
         let Some((t, _)) = self.open.clone() else { return };
         self.store.update(cx, |store, cx| store.update(&t.source.id, &t.source.name, &t.manga, cx, f));
+        crate::sync::run(self.store.clone(), cx);
         cx.notify();
     }
 
@@ -232,7 +233,6 @@ impl SeriesMenu {
                     this.evict_custom_cover(&old, cx);
                     store.read(cx).remove_custom_cover_if_unused(&old);
                 }
-                crate::sync::run(store.clone(), cx);
                 this.error = None;
                 cx.notify();
             });
@@ -346,12 +346,17 @@ impl SeriesMenu {
 impl SeriesMenu {
     fn error_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let message = self.error.clone()?;
+        let store = self.store.read(cx);
+        let mut bottom = crate::library::bar_room() + if crate::update::pending(store).is_some() { 76. } else { 24. };
+        if store.group_note().is_some() || !store.library_undo().is_empty() {
+            bottom += 64.; // the undo pill's 52 and a gap
+        }
         Some(
             div()
                 .id("cover-error")
                 .occlude()
                 .absolute()
-                .bottom(u(24.))
+                .bottom(u(bottom))
                 .right(u(24.))
                 .h(u(48.))
                 .max_w(u(480.))
