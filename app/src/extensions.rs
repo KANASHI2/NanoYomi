@@ -44,8 +44,30 @@ impl Ext {
     }
 
     pub fn is_update_over(&self, have: &str) -> bool {
-        !self.key.is_empty() && self.version != have
+        !self.key.is_empty() && is_newer(&self.version, have)
     }
+}
+
+fn parse_version(v: &str) -> Vec<u64> {
+    v.split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| p.parse().ok())
+        .collect()
+}
+
+fn is_newer(candidate: &str, current: &str) -> bool {
+    let (a, b) = (parse_version(candidate), parse_version(current));
+    if a.is_empty() && b.is_empty() {
+        return false;
+    }
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+        if x != y {
+            return x > y;
+        }
+    }
+    false
 }
 
 impl Ext {
@@ -459,9 +481,12 @@ mod tests {
     }
 
     #[test]
-    fn only_a_listed_extension_with_another_version_is_an_update() {
+    fn only_a_listed_extension_with_a_newer_version_is_an_update() {
         assert!(ext(1).is_update_over("1.4.1"));
         assert!(!ext(1).is_update_over("1.4.2"));
+        assert!(!ext(1).is_update_over("1.4.3"));
+        assert!(!ext(1).is_update_over("1.10.0"));
+        assert!(is_newer("1.4.10", "1.4.9"));
         assert!(!Ext::orphan("p", "n", "1", vec![], String::new()).is_update_over("0.9"));
     }
 

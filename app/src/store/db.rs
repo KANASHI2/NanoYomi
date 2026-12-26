@@ -971,6 +971,8 @@ mod tests {
             solver_url: "http://solver".into(),
             page_cache_mb: Some(512),
             prefs: Prefs {
+                ext_updates_off: false,
+                last_ext_update_check: 0,
                 incognito: false,
                 host_heap_mb: Some(2048),
                 vertical_reader: true,

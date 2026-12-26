@@ -42,6 +42,8 @@ pub struct Registry {
     pub index: Option<Arc<Vec<Ext>>>,
     pub status: SharedString,
     pub index_errors: Vec<String>,
+    pub update_errors: std::collections::HashMap<String, String>,
+    keys: std::collections::HashMap<String, String>,
 }
 
 impl Registry {
@@ -53,6 +55,8 @@ impl Registry {
             installed: HashSet::new(),
             versions: Default::default(),
             icons: Default::default(),
+            update_errors: Default::default(),
+            keys: Default::default(),
             ready: false,
             busy: HashSet::new(),
             errors: Default::default(),
@@ -83,13 +87,13 @@ impl Registry {
                 async move {
                     let mut cx = cx;
                     let result = call(&host, &mut cx, "load", json!({ "jar": jar, "signingKey": key })).await;
-                    (pkg, version, icon, result)
+                    (pkg, version, key, icon, result)
                 }
             }))
             .await;
             this.update(cx, |r, cx| {
-                for (pkg, version, icon, result) in loaded {
-                    apply_loaded(r, pkg, version, icon, result);
+                for (pkg, version, key, icon, result) in loaded {
+                    apply_loaded(r, pkg, version, key, icon, result);
                 }
                 r.sources.sort_by_cached_key(|s| s.name.to_lowercase());
                 r.ready = true;
@@ -176,7 +180,10 @@ impl Registry {
     pub fn refresh_index(&mut self, repos: Vec<Repo>, cx: &mut Context<Self>) {
         let dir = self.data_dir.clone();
         cx.spawn(async move |this, cx| {
-            let cached = { let (dir, repos) = (dir.clone(), repos.clone()); cx.background_executor().spawn(async move { extensions::cached_index(&repos, &dir) }).await };
+            let cached = {
+                let (dir, repos) = (dir.clone(), repos.clone());
+                cx.background_executor().spawn(async move { extensions::cached_index(&repos, &dir) }).await
+            };
             let _ = this.update(cx, |r, cx| {
                 r.index = Some(Arc::new(cached));
                 cx.notify();
@@ -185,6 +192,31 @@ impl Registry {
             let _ = this.update(cx, |r, cx| {
                 r.index = Some(Arc::new(fresh));
                 r.index_errors = errors;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_index_daily(&mut self, store: Entity<Store>, cx: &mut Context<Self>) {
+        let repos = store.read(cx).repos().to_vec();
+        let dir = self.data_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let (fresh, errors) = cx
+                .background_executor()
+                .spawn(async move { extensions::fetch_index(&repos, &dir) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                r.index = Some(Arc::new(fresh));
+                let ok = errors.is_empty();
+                r.index_errors = errors;
+                if ok {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.last_ext_update_check = now_ms));
+                }
                 cx.notify();
             });
         })
@@ -239,10 +271,18 @@ impl Registry {
         cx.spawn(async move |this, cx| {
             let jar = cx.background_executor().spawn(async move { job(&dir) }).await;
             match jar {
-                Ok(jar) => load(&this, &host, cx, pkg.clone(), jar).await,
-                Err(e) => {
-                    let _ = this.update(cx, |r, _| r.status = e.into());
-                }
+             Ok(jar) => {
+                 let _ = this.update(cx, |r, _| { r.update_errors.remove(&pkg); });
+                 load(&this, &host, cx, pkg.clone(), jar).await
+             }
+             Err(e) => {
+                let _ = this.update(cx, |r, _| {
+                    r.status = e.clone().into();
+                    if r.installed.contains(&pkg) {
+                        r.update_errors.insert(pkg.clone(), e);
+                    }
+                });
+            }
             }
             let _ = this.update(cx, |r, cx| {
                 r.busy.remove(&pkg);
@@ -258,10 +298,17 @@ impl Registry {
         extensions::uninstall(pkg, &self.data_dir);
         self.installed.remove(pkg);
         self.versions.remove(pkg);
+        self.keys.remove(pkg);
         self.icons.remove(pkg);
         self.sources.retain(|s| s.pkg != pkg);
+        self.update_errors.remove(pkg);
         cx.notify();
     }
+
+    pub fn same_key(&self, e: &Ext) -> bool {
+        self.keys.get(&e.pkg).is_none_or(|k| e.key.eq_ignore_ascii_case(k))
+    }
+
     /// Installed extensions with a newer version in the index, and how many are updating.
     pub fn updates(&self) -> (Vec<Ext>, usize) {
         let Some(index) = self.index.as_deref() else {
@@ -269,7 +316,7 @@ impl Registry {
         };
         let mut best: std::collections::HashMap<&str, &Ext> = std::collections::HashMap::new();
         for e in index {
-            if !self.installed.contains(&e.pkg) {
+            if !self.installed.contains(&e.pkg) || !self.same_key(e) {
                 continue;
             }
             let have = self.versions.get(&e.pkg).map_or(e.version.as_str(), |v| v.as_str());
@@ -299,9 +346,10 @@ fn preferred(filter: Option<&str>, offered: &[String]) -> Option<Vec<String>> {
     Some(vec![lang.to_string()])
 }
 
-fn apply_loaded(r: &mut Registry, pkg: String, version: String, icon: Option<String>, result: Result<serde_json::Value, String>) {
+fn apply_loaded(r: &mut Registry, pkg: String, version: String, key: String, icon: Option<String>, result: Result<serde_json::Value, String>) {
     r.installed.insert(pkg.clone());
     r.versions.insert(pkg.clone(), version);
+    r.keys.insert(pkg.clone(), key);
     match icon {
         Some(icon) => r.icons.insert(pkg.clone(), icon),
         None => r.icons.remove(&pkg),
@@ -334,7 +382,7 @@ async fn load(this: &WeakEntity<Registry>, host: &Arc<Host>, cx: &mut AsyncApp, 
     let icon = extensions::icon_for(&jar);
     let result = call(host, cx, "load", json!({ "jar": jar, "signingKey": key })).await;
     let _ = this.update(cx, |r, cx| {
-        apply_loaded(r, pkg, version, icon, result);
+        apply_loaded(r, pkg, version, key, icon, result);
         r.sources.sort_by_cached_key(|s| s.name.to_lowercase());
         cx.notify();
     });

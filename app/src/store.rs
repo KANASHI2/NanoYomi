@@ -740,6 +740,10 @@ pub struct Prefs {
     #[serde(default)]
     pub dismissed_update: String,
     #[serde(default)]
+    pub ext_updates_off: bool,
+    #[serde(default)]
+    pub last_ext_update_check: i64,
+    #[serde(default)]
     pub source_order: Vec<String>,
     /// Packages of the extensions kept at the top of the sidebar and the installed list
     #[serde(default)]

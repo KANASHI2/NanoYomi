@@ -974,6 +974,12 @@ impl Render for Settings {
                 let store = self.store.clone();
                 small_button(id, label, off == value).on_click(move |_, _, cx| store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.updates_off = value)))
             };
+            let ext_off = s.prefs().ext_updates_off;
+            let ext_chip = |id: &'static str, label: &'static str, value: bool| {
+                let store = self.store.clone();
+                small_button(id, label, ext_off == value)
+                    .on_click(move |_, _, cx| store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.ext_updates_off = value)))
+            };
             let status = match &found {
                 Some(u) => format!("Nano {} is available", u.version),
                 None if note.is_empty() => format!("You have Nano {have}"),
@@ -984,7 +990,13 @@ impl Render for Settings {
                 row(
                     "Check for updates",
                     "Look for a new Nano release when the app starts, at most once a day. A banner links to the download. Nothing is installed for you.",
-                    div().child(chip("updates-off", "Off", true)).child(chip("updates-on", "On", false)),
+                    div().flex().gap_2().child(chip("updates-off", "Off", true)).child(chip("updates-on", "On", false)),
+                )
+                .into_any_element(),
+                row(
+                    "Check extension updates daily",
+                    "Check your repos once a day in the background.",
+                    div().flex().gap_2().child(ext_chip("ext-check-off", "Off", true)).child(ext_chip("ext-check-on", "On", false)),
                 )
                 .into_any_element(),
                 div()

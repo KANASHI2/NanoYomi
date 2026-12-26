@@ -453,17 +453,7 @@ impl Catalog {
     }
 
     fn updates(&self, cx: &Context<Self>) -> (Vec<Ext>, usize) {
-        let registry = self.registry.read(cx);
-        let mut seen = HashSet::new();
-        let (mut todo, mut running) = (vec![], 0);
-        for e in &self.installed {
-            let have = registry.versions.get(&e.pkg).map_or(e.version.as_str(), |v| v.as_str());
-            if !e.is_update_over(have) || !seen.insert(e.pkg.as_str()) {
-                continue;
-            }
-            if registry.busy.contains(&e.pkg) { running += 1 } else { todo.push(e.clone()) }
-        }
-        (todo, running)
+        self.registry.read(cx).updates()
     }
 
     fn update_all_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -497,7 +487,7 @@ impl Catalog {
         // Drop the stack trace the host adds.
         let error = registry.errors.get(&e.pkg).map(|err| format!("Couldn't load: {}", err.lines().next().unwrap_or(err)));
         let have = registry.versions.get(&e.pkg).cloned().unwrap_or_else(|| e.version.clone());
-        let update = e.is_update_over(&have).then(|| {
+        let update = (registry.same_key(&e) && e.is_update_over(&have)).then(|| {
             let id = SharedString::from(format!("up-{}", row_key(&e)));
             if registry.busy.contains(&e.pkg) {
                 small_button(id, "Updating…", false).opacity(0.6)
