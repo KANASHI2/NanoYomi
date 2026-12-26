@@ -271,18 +271,30 @@ impl Registry {
         cx.spawn(async move |this, cx| {
             let jar = cx.background_executor().spawn(async move { job(&dir) }).await;
             match jar {
-             Ok(jar) => {
-                 let _ = this.update(cx, |r, _| { r.update_errors.remove(&pkg); });
-                 load(&this, &host, cx, pkg.clone(), jar).await
-             }
-             Err(e) => {
-                let _ = this.update(cx, |r, _| {
-                    r.status = e.clone().into();
-                    if r.installed.contains(&pkg) {
-                        r.update_errors.insert(pkg.clone(), e);
+                Ok(jar) => {
+                    let was_installed = this
+                        .update(cx, |r, _| {
+                            r.update_errors.remove(&pkg);
+                            r.installed.contains(&pkg)
+                        })
+                        .unwrap_or(false);
+                    load(&this, &host, cx, pkg.clone(), jar).await;
+                    if was_installed {
+                        let _ = this.update(cx, |r, _| {
+                            if let Some(e) = r.errors.get(&pkg).cloned() {
+                                r.update_errors.insert(pkg.clone(), e);
+                            }
+                        });
                     }
-                });
-            }
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |r, _| {
+                        r.status = e.clone().into();
+                        if r.installed.contains(&pkg) {
+                            r.update_errors.insert(pkg.clone(), e);
+                        }
+                    });
+                }
             }
             let _ = this.update(cx, |r, cx| {
                 r.busy.remove(&pkg);

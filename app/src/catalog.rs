@@ -485,7 +485,12 @@ impl Catalog {
         let langs = registry.languages(&e.pkg);
         let multi = langs.len() > 1;
         // Drop the stack trace the host adds.
-        let error = registry.errors.get(&e.pkg).map(|err| format!("Couldn't load: {}", err.lines().next().unwrap_or(err)));
+        let error = registry
+            .update_errors
+            .get(&e.pkg)
+            .map(|err| ("Update failed", err))
+            .or_else(|| registry.errors.get(&e.pkg).map(|err| ("Couldn't load", err)))
+            .map(|(what, err)| format!("{what}: {}", err.lines().next().unwrap_or(err)));
         let have = registry.versions.get(&e.pkg).cloned().unwrap_or_else(|| e.version.clone());
         let update = (registry.same_key(&e) && e.is_update_over(&have)).then(|| {
             let id = SharedString::from(format!("up-{}", row_key(&e)));

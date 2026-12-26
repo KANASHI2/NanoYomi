@@ -554,7 +554,7 @@ impl Render for Check {
                 .id("check-pill")
                 .occlude()
                 .absolute()
-                .bottom(u(if crate::update::pending(self.store.read(cx)).is_some() { 24. + 52. } else { 24. }))
+                .bottom(u(if crate::update::pending(self.store.read(cx)).is_some() || crate::ext_banner_visible() { 24. + 52. } else { 24. }))
                 .right(u(24.))
                 .h(u(40.))
                 .pl(u(16.))

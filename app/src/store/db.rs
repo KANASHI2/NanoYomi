@@ -215,10 +215,12 @@ fn settings(d: &Data) -> Settings {
             ("chapters_oldest_first", flag(p.chapters_oldest_first)),
             ("hide_cover_hero", flag(p.hide_cover_hero)),
             ("updates_off", flag(p.updates_off)),
+            ("ext_updates_off", flag(p.ext_updates_off)),
             ("migrate_skip_chapters", flag(p.migrate_skip_chapters)),
             ("migrate_skip_categories", flag(p.migrate_skip_categories)),
             ("migrate_delete_downloads", flag(p.migrate_delete_downloads)),
             ("last_update_check", int(p.last_update_check)),
+            ("last_ext_update_check", int(p.last_ext_update_check)),
             ("dismissed_update", text(&p.dismissed_update)),
             ("download_dir", text(&p.download_dir)),
             ("screenshot_dir", text(&p.screenshot_dir)),
@@ -332,10 +334,12 @@ fn apply_settings(d: &mut Data, scalars: HashMap<String, Sql>, items: Vec<(Strin
     p.chapters_oldest_first = on("chapters_oldest_first", p.chapters_oldest_first);
     p.hide_cover_hero = on("hide_cover_hero", p.hide_cover_hero);
     p.updates_off = on("updates_off", p.updates_off);
+    p.ext_updates_off = on("ext_updates_off", p.ext_updates_off);
     p.migrate_skip_chapters = on("migrate_skip_chapters", p.migrate_skip_chapters);
     p.migrate_skip_categories = on("migrate_skip_categories", p.migrate_skip_categories);
     p.migrate_delete_downloads = on("migrate_delete_downloads", p.migrate_delete_downloads);
     p.last_update_check = num("last_update_check", p.last_update_check);
+    p.last_ext_update_check = num("last_ext_update_check", p.last_ext_update_check);
     p.dismissed_update = txt("dismissed_update", &p.dismissed_update);
     p.download_dir = txt("download_dir", &p.download_dir);
     p.screenshot_dir = txt("screenshot_dir", &p.screenshot_dir);
@@ -971,8 +975,8 @@ mod tests {
             solver_url: "http://solver".into(),
             page_cache_mb: Some(512),
             prefs: Prefs {
-                ext_updates_off: false,
-                last_ext_update_check: 0,
+                ext_updates_off: true,
+                last_ext_update_check: 19,
                 incognito: false,
                 host_heap_mb: Some(2048),
                 vertical_reader: true,
@@ -1157,6 +1161,8 @@ mod tests {
         (expected.prefs.hide_cover_dim, expected.prefs.hide_cover_labels, expected.prefs.hide_cover_count) = (false, false, false);
         expected.prefs.last_chapter_check = 0;
         expected.prefs.launch_check_off = false;
+        expected.prefs.ext_updates_off = false;
+        expected.prefs.last_ext_update_check = 0;
         expected.prefs.paused_sources.clear();
         expected.prefs.paused_categories.clear();
         expected.prefs.auto_by_category = false;
