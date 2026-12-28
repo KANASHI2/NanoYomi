@@ -46,6 +46,10 @@ impl Ext {
     pub fn is_update_over(&self, have: &str) -> bool {
         !self.key.is_empty() && is_newer(&self.version, have)
     }
+
+    pub fn speaks(&self, lang: &str) -> bool {
+        self.langs.len() == 1 && self.langs[0] == lang
+    }
 }
 
 fn parse_version(v: &str) -> Vec<u64> {

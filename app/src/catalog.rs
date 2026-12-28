@@ -765,14 +765,15 @@ impl Render for Catalog {
             let is_on = |r: &Ext| registry.installed.contains(&r.pkg) && r.site.as_ref().is_none_or(|s| store.sites(&r.pkg).is_none_or(|on| on.contains(s)));
             let matches = |e: &Ext| {
                 (query.is_empty() || e.name.to_lowercase().contains(query))
-                    && list_key.2.as_ref().is_none_or(|l| e.langs.iter().any(|x| x == l || x == "all"))
+                    && list_key.2.as_ref().is_none_or(|l| e.speaks(l))
                     && (list_key.3 || !e.nsfw) && !flagged(e)
             };
+            let lang_ok = |e: &Ext| list_key.2.as_ref().is_none_or(|l| e.speaks(l));
             self.installed.clear();
             self.available.clear();
             for r in &self.expanded {
                 if is_on(r) {
-                    if !flagged(r) {
+                    if !flagged(r) && lang_ok(r) {
                         self.installed.push(r.clone());
                     }
                 } else if matches(r) {
@@ -785,7 +786,10 @@ impl Render for Catalog {
                 let name = registry.sources.iter().find(|s| &s.pkg == pkg).map_or_else(|| pkg.rsplit('.').next().unwrap_or(pkg).to_string(), |s| s.name.clone());
                 let langs = registry.languages(pkg);
                 let icon_url = registry.icons.get(pkg).cloned().unwrap_or_default();
-                self.installed.push(Ext::orphan(pkg, &name, registry.versions.get(pkg).map_or("", |v| v.as_str()), langs, icon_url));
+                let orphan = Ext::orphan(pkg, &name, registry.versions.get(pkg).map_or("", |v| v.as_str()), langs, icon_url);
+                if lang_ok(&orphan) {
+                    self.installed.push(orphan);
+                }
             }
             // Same order as the sidebar, and extensions it doesn't list go last
             let pins = &store.prefs().pinned;
