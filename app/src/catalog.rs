@@ -72,6 +72,7 @@ pub struct Catalog {
     expanded: Vec<Ext>,
     known_pkgs: HashSet<String>,
     top_langs: Vec<String>,
+    installed_total: usize,
     built_list: Option<(u64, String, Option<String>, bool)>,
     moves: crate::sidebar::Reflow,
     local_scroll: gpui::ScrollHandle,
@@ -149,6 +150,7 @@ impl Catalog {
             expanded: vec![],
             known_pkgs: HashSet::new(),
             top_langs: vec![],
+            installed_total: 0,
             built_list: None,
             moves: Default::default(),
             _subs: subs,
@@ -763,18 +765,22 @@ impl Render for Catalog {
             let (hide, mixed) = (flags.get(crate::store::Area::Extensions), flags.mixed);
             let flagged = |e: &Ext| hide && (e.nsfw || (mixed && e.mixed));
             let is_on = |r: &Ext| registry.installed.contains(&r.pkg) && r.site.as_ref().is_none_or(|s| store.sites(&r.pkg).is_none_or(|on| on.contains(s)));
+            let lang_ok = |e: &Ext| list_key.2.as_ref().is_none_or(|l| e.speaks(l));
             let matches = |e: &Ext| {
                 (query.is_empty() || e.name.to_lowercase().contains(query))
-                    && list_key.2.as_ref().is_none_or(|l| e.speaks(l))
+                    && lang_ok(e)
                     && (list_key.3 || !e.nsfw) && !flagged(e)
             };
-            let lang_ok = |e: &Ext| list_key.2.as_ref().is_none_or(|l| e.speaks(l));
             self.installed.clear();
+            self.installed_total = 0;
             self.available.clear();
             for r in &self.expanded {
                 if is_on(r) {
-                    if !flagged(r) && lang_ok(r) {
-                        self.installed.push(r.clone());
+                    if !flagged(r) {
+                        self.installed_total += 1;
+                        if lang_ok(r) {
+                            self.installed.push(r.clone());
+                        }
                     }
                 } else if matches(r) {
                     self.available.push(r.clone());
@@ -787,6 +793,7 @@ impl Render for Catalog {
                 let langs = registry.languages(pkg);
                 let icon_url = registry.icons.get(pkg).cloned().unwrap_or_default();
                 let orphan = Ext::orphan(pkg, &name, registry.versions.get(pkg).map_or("", |v| v.as_str()), langs, icon_url);
+                self.installed_total += 1;
                 if lang_ok(&orphan) {
                     self.installed.push(orphan);
                 }
@@ -807,13 +814,13 @@ impl Render for Catalog {
 
         let repos = self.store.read(cx).repos().len();
         let note = match repos {
-            0 => format!("{} installed · no repos yet", self.installed.len()),
-            1 => format!("{} installed · {} in 1 repo", self.installed.len(), self.index_len),
-            n => format!("{} installed · {} in {n} repos", self.installed.len(), self.index_len),
+            0 => format!("{} installed · no repos yet", self.installed_total),
+            1 => format!("{} installed · {} in 1 repo", self.installed_total, self.index_len),
+            n => format!("{} installed · {} in {n} repos", self.installed_total, self.index_len),
         };
 
         let mut items = vec![];
-        if !self.installed.is_empty() {
+        if self.installed_total > 0 {
             items.push(Item::Label(Section::Installed));
             if self.installed_open {
                 items.extend((0..self.installed.len()).map(Item::Installed));
